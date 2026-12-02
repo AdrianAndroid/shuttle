@@ -1,0 +1,118 @@
+// Package ingest 接收 OTLP/HTTP 负载。
+//
+// 接收语义（design.md §4）：
+//
+//	方法不是 POST        → 405
+//	Content-Type 不认识  → 415
+//	解包失败             → 400（调用方的错，可以告知）
+//	解包成功             → 立即 200，之后的事与调用方无关
+//	队列满               → 200 + dropped++（丢弃不反压）
+package ingest
+
+import (
+	"errors"
+	"io"
+	"log/slog"
+	"mime"
+	"net/http"
+	"strings"
+	"time"
+
+	collectortrace "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/adrianandroid/lattice/shuttle/internal/metrics"
+	"github.com/adrianandroid/lattice/shuttle/internal/route"
+)
+
+// Handler 处理 /v1/traces。
+type Handler struct {
+	Router      *route.Router
+	Counters    *metrics.Counters
+	MaxBody     int64
+	Log         *slog.Logger
+}
+
+const (
+	ctProto = "application/x-protobuf"
+	ctProto2 = "application/protobuf"
+	ctJSON  = "application/json"
+)
+
+// ServeHTTP 实现 http.Handler。
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "只接受 POST", http.StatusMethodNotAllowed)
+		return
+	}
+
+	ct, ok := normalizeContentType(r.Header.Get("Content-Type"))
+	if !ok {
+		http.Error(w, "Content-Type 只接受 protobuf 或 JSON", http.StatusUnsupportedMediaType)
+		return
+	}
+
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, h.MaxBody))
+	if err != nil {
+		h.Counters.DecodedFailed.Add(1)
+		http.Error(w, "读取请求体失败或超出上限", http.StatusBadRequest)
+		return
+	}
+
+	// 解包只为一个目的：判断这是不是能读懂的 OTLP。不为解析内容。
+	if err := decode(body, ct); err != nil {
+		h.Counters.DecodedFailed.Add(1)
+		h.Log.Debug("解包失败", "err", err, "type", ct, "bytes", len(body))
+		http.Error(w, "无法解析 OTLP 负载", http.StatusBadRequest)
+		return
+	}
+
+	h.Counters.Received.Add(1)
+
+	// 深拷贝一份给后台：r.Body 的缓冲会被复用，不能直接传引用。
+	payload := make([]byte, len(body))
+	copy(payload, body)
+
+	h.Router.Enqueue(route.Job{
+		Body:        payload,
+		ContentType: r.Header.Get("Content-Type"),
+		ReceivedAt:  time.Now(),
+	})
+
+	// 无论入队成功与否都返回 200：催调用方重发只会让情况更糟。
+	w.WriteHeader(http.StatusOK)
+}
+
+func normalizeContentType(raw string) (string, bool) {
+	if raw == "" {
+		return "", false
+	}
+	mt, _, err := mime.ParseMediaType(raw)
+	if err != nil {
+		if strings.Contains(raw, ctProto) || strings.Contains(raw, ctProto2) {
+			return ctProto, true
+		}
+		return "", false
+	}
+	switch mt {
+	case ctProto, ctProto2:
+		return ctProto, true
+	case ctJSON:
+		return ctJSON, true
+	default:
+		return "", false
+	}
+}
+
+func decode(body []byte, ct string) error {
+	if len(body) == 0 {
+		return errors.New("空请求体")
+	}
+	req := &collectortrace.ExportTraceServiceRequest{}
+	if ct == ctJSON {
+		return protojson.Unmarshal(body, req)
+	}
+	return proto.Unmarshal(body, req)
+}

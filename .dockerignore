@@ -1,0 +1,7 @@
+.git
+.gitignore
+deploy
+scripts
+*.md
+Dockerfile
+.dockerignore

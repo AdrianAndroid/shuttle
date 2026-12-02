@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>shuttle</title>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#171a21; --line:#242a35; --fg:#e6e9ef; --dim:#8b93a7;
+    --ok:#3ddc97; --warn:#f5b83d; --bad:#ff5f56; --accent:#5b9dff;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);
+    font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB",sans-serif}
+  header{display:flex;align-items:center;gap:16px;padding:16px 20px;border-bottom:1px solid var(--line)}
+  header h1{font-size:16px;margin:0;font-weight:600;letter-spacing:.5px}
+  .pill{font-size:12px;color:var(--dim);border:1px solid var(--line);border-radius:999px;padding:2px 10px}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--dim);display:inline-block;margin-right:6px}
+  .dot.ok{background:var(--ok)} .dot.bad{background:var(--bad)} .dot.warn{background:var(--warn)}
+  main{padding:20px;display:grid;gap:16px;grid-template-columns:repeat(4,1fr)}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+  .card .label{color:var(--dim);font-size:12px;margin-bottom:6px}
+  .card .value{font-size:26px;font-variant-numeric:tabular-nums;font-weight:600}
+  .card .sub{color:var(--dim);font-size:12px;margin-top:4px;height:16px}
+  .wide{grid-column:span 4}
+  .wide.half{grid-column:span 2}
+  canvas{width:100%;height:140px;display:block}
+  #logs{height:300px;overflow:auto;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;
+    background:#0b0d11;border:1px solid var(--line);border-radius:8px;padding:10px}
+  #logs div{white-space:pre-wrap;word-break:break-all}
+  .t{color:#5c6478} .INFO{color:#9fb0cc} .WARN{color:var(--warn)} .ERROR{color:var(--bad)} .DEBUG{color:#6c768c}
+  .row{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
+  .row h2{font-size:13px;margin:0;font-weight:600;color:var(--dim);letter-spacing:.5px}
+  .ds{display:flex;gap:24px;flex-wrap:wrap}
+  .ds div{min-width:150px}
+  .ds .k{color:var(--dim);font-size:12px}
+  .ds .v{font-size:15px;margin-top:2px}
+  @media(max-width:900px){main{grid-template-columns:repeat(2,1fr)} .wide,.wide.half{grid-column:span 2}}
+</style>
+</head>
+<body>
+<header>
+  <h1>shuttle</h1>
+  <span class="pill" id="ver">—</span>
+  <span class="pill" id="up">—</span>
+  <span class="pill"><span class="dot" id="healthDot"></span><span id="healthText">连接中…</span></span>
+  <span class="pill" style="margin-left:auto">只读面板 · 重启即清零</span>
+</header>
+
+<main>
+  <div class="card"><div class="label">已接收</div><div class="value" id="received">0</div><div class="sub" id="receivedSub"></div></div>
+  <div class="card"><div class="label">已转发</div><div class="value" id="ok">0</div><div class="sub" id="okSub"></div></div>
+  <div class="card"><div class="label">转发失败</div><div class="value" id="failed">0</div><div class="sub" id="failedSub"></div></div>
+  <div class="card"><div class="label">已丢弃</div><div class="value" id="dropped">0</div><div class="sub" id="droppedSub"></div></div>
+
+  <div class="card wide">
+    <div class="row"><h2>队列深度 · 最近 5 分钟</h2><span class="pill" id="qdepth">0</span></div>
+    <canvas id="chart" height="140"></canvas>
+  </div>
+
+  <div class="card wide half">
+    <div class="row"><h2>下游</h2></div>
+    <div class="ds">
+      <div><div class="k">Langfuse</div><div class="v" id="dsState">unknown</div><div class="k" id="dsTimes"></div></div>
+      <div><div class="k">解码失败</div><div class="v" id="decodeFailed">0</div></div>
+    </div>
+  </div>
+
+  <div class="card wide half">
+    <div class="row"><h2>状态摘要</h2></div>
+    <div class="ds">
+      <div><div class="k">运行时长</div><div class="v" id="up2">—</div></div>
+      <div><div class="k">采样点</div><div class="v" id="points">0</div></div>
+    </div>
+  </div>
+
+  <div class="card wide">
+    <div class="row"><h2>日志 · 内存 1000 行 · 实时</h2><span class="pill" id="logState">连接中</span></div>
+    <div id="logs"></div>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let lastSnap = null;
+
+function fmt(n){ return n.toLocaleString('en-US'); }
+
+async function tick(){
+  let d;
+  try{
+    const r = await fetch('/api/snapshot', {cache:'no-store'});
+    d = await r.json();
+  }catch(e){
+    $('healthText').textContent = '面板失联';
+    $('healthDot').className = 'dot bad';
+    return;
+  }
+  lastSnap = d;
+  const c = d.counters || {};
+  $('received').textContent = fmt(c.received||0);
+  $('ok').textContent = fmt(c.forwarded_ok||0);
+  $('failed').textContent = fmt(c.forwarded_failed||0);
+  $('dropped').textContent = fmt(c.dropped||0);
+  $('decodeFailed').textContent = fmt(c.decoded_failed||0);
+  $('qdepth').textContent = fmt(c.queue_depth||0);
+
+  const ds = d.downstream || {};
+  $('dsState').textContent = ds.state || 'unknown';
+  $('dsState').style.color = ds.state==='alive' ? 'var(--ok)' : ds.state==='dead' ? 'var(--bad)' : 'var(--dim)';
+  const parts=[];
+  if(ds.last_ok) parts.push('OK ' + ds.last_ok.slice(11,19));
+  if(ds.last_failure) parts.push('失败 ' + ds.last_failure.slice(11,19));
+  $('dsTimes').textContent = parts.join(' / ') || '尚无导出记录';
+
+  $('ver').textContent = d.version || 'dev';
+  $('up').textContent = d.uptime || '—';
+  $('up2').textContent = d.uptime || '—';
+  $('points').textContent = (d.samples||[]).length;
+
+  const alive = ds.state !== 'dead';
+  $('healthDot').className = 'dot ' + (alive?'ok':'bad');
+  $('healthText').textContent = alive ? '接收正常（/health 200）' : '下游不可达（/health 仍 200）';
+
+  drawChart(d.samples||[]);
+}
+
+function drawChart(samples){
+  const cv = $('chart'), ctx = cv.getContext('2d');
+  const w = cv.clientWidth, h = cv.clientHeight;
+  const dpr = window.devicePixelRatio || 1;
+  cv.width = w*dpr; cv.height = h*dpr;
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,w,h);
+
+  if(!samples.length) return;
+  const vals = samples.map(s=>s.queue_depth);
+  const max = Math.max(8, Math.max(...vals)*1.2);
+  const stepX = w / Math.max(1, samples.length-1);
+
+  ctx.strokeStyle = '#242a35'; ctx.lineWidth = 1;
+  for(let i=0;i<=4;i++){
+    const y = h - (h-10)*i/4 - 4;
+    ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(w,y); ctx.stroke();
+  }
+  ctx.beginPath();
+  vals.forEach((v,i)=>{
+    const x = i*stepX, y = h - 4 - (h-14)*(v/max);
+    i ? ctx.lineTo(x,y) : ctx.moveTo(x,y);
+  });
+  ctx.strokeStyle = '#5b9dff'; ctx.lineWidth = 1.6; ctx.stroke();
+  ctx.lineTo(w,h); ctx.lineTo(0,h); ctx.closePath();
+  const g = ctx.createLinearGradient(0,0,0,h);
+  g.addColorStop(0,'rgba(91,157,255,.28)'); g.addColorStop(1,'rgba(91,157,255,0)');
+  ctx.fillStyle = g; ctx.fill();
+}
+
+function addLog(rec){
+  const box = $('logs');
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  const el = document.createElement('div');
+  const span = document.createElement('span');
+  span.className = rec.level || 'INFO';
+  span.textContent = `${rec.time||''} ${rec.level||''} ${rec.msg||''} ${rec.attrs||''}`;
+  el.appendChild(span);
+  box.appendChild(el);
+  while(box.childElementCount > 300) box.removeChild(box.firstChild);
+  if(atBottom) box.scrollTop = box.scrollHeight;
+}
+
+function connectLogs(){
+  const es = new EventSource('/api/logs/stream');
+  es.onopen = ()=>{ $('logState').textContent = '实时'; };
+  es.onerror = ()=>{ $('logState').textContent = '重连中…'; };
+  es.onmessage = ev=>{
+    try{ addLog(JSON.parse(ev.data)); }catch(e){}
+  };
+}
+
+tick();
+setInterval(tick, 1000);
+connectLogs();
+window.addEventListener('resize', ()=>{ if(lastSnap) drawChart(lastSnap.samples||[]); });
+</script>
+</body>
+</html>

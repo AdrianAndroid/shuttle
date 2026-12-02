@@ -1,0 +1,39 @@
+# 台式机（192.168.2.2）上的 shuttle 编排。
+#   cd shuttle/deploy/compose && docker compose up -d --build
+#
+# 面板：  http://192.168.2.2:8098
+# 采集：  http://192.168.2.2:8099/v1/traces   ← new-api 容器用宿主 IP 访问
+name: lattice-shuttle
+
+services:
+  shuttle:
+    build:
+      context: ../..
+      target: ${SHUTTLE_TARGET:-prod}
+      args:
+        VERSION: ${SHUTTLE_VERSION:-dev}
+        COMMIT: ${SHUTTLE_COMMIT:-none}
+    image: lattice/shuttle:${SHUTTLE_TAG:-dev}
+    container_name: lattice-shuttle
+    env_file:
+      - ../shuttle.env
+    ports:
+      - "8099:8099"   # 采集：只给 new-api 用，不做反代
+      - "8098:8098"   # 面板：局域网直接看
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/shuttle", "healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s

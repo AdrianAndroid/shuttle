@@ -1,0 +1,84 @@
+# 台式机上的最小 Langfuse v3，供 shuttle 做真实下游。
+# 复用已有的 tsdd-minio（9000），只新建一个 bucket。
+name: lattice-langfuse
+
+x-langfuse-env: &lfenv
+  DATABASE_URL: postgresql://langfuse:langfuse@postgres:5432/langfuse
+  NEXTAUTH_URL: http://192.168.2.2:3001
+  NEXTAUTH_SECRET: b249e809daa1315fe306761d4e1f8a84
+  SALT: 4IFqedKgZGEv+6G7BHr7+v5b0PgjeDM3KefRESPOqOo=
+  # 必须 64 位十六进制（32 字节），否则 worker 起不来
+  ENCRYPTION_KEY: 446ef42b3af483934942c8faeb033ad2c1a85a5cda47dcc9f45ec63af9546139
+  TELEMETRY_ENABLED: "false"
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+  CLICKHOUSE_CLUSTER_ENABLED: "false"
+  CLICKHOUSE_USER: default
+  CLICKHOUSE_PASSWORD: chpass
+  CLICKHOUSE_DB: default
+  REDIS_CONNECTION_STRING: redis://:redispass@redis:6379
+  LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+  LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: tsddminio
+  LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: tsddMinio2026!
+  LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://192.168.2.2:9000
+  LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+  LANGFUSE_INIT_ORG_ID: lattice
+  LANGFUSE_INIT_ORG_NAME: Lattice
+  LANGFUSE_INIT_PROJECT_ID: lattice-shuttle
+  LANGFUSE_INIT_PROJECT_NAME: lattice-shuttle
+  LANGFUSE_INIT_PROJECT_PUBLIC_KEY: pk-lf-lattice
+  LANGFUSE_INIT_PROJECT_SECRET_KEY: sk-lf-lattice
+  LANGFUSE_INIT_USER_EMAIL: admin@lattice.local
+  LANGFUSE_INIT_USER_NAME: admin
+  LANGFUSE_INIT_USER_PASSWORD: lattice12345
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: lf-postgres
+    environment:
+      POSTGRES_USER: langfuse
+      POSTGRES_PASSWORD: langfuse
+      POSTGRES_DB: langfuse
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.3
+    container_name: lf-clickhouse
+    environment:
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: chpass
+      CLICKHOUSE_DB: default
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    volumes:
+      - ./chdata:/var/lib/clickhouse
+    ports:
+      - "127.0.0.1:8123:8123"
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: lf-redis
+    command: ["redis-server", "--requirepass", "redispass"]
+    restart: unless-stopped
+
+  langfuse-web:
+    image: langfuse/langfuse:3
+    container_name: lf-web
+    environment: *lfenv
+    ports:
+      - "3001:3000"
+    depends_on: [postgres, clickhouse, redis]
+    restart: unless-stopped
+
+  langfuse-worker:
+    image: langfuse/langfuse-worker:3
+    container_name: lf-worker
+    environment: *lfenv
+    depends_on: [postgres, clickhouse, redis]
+    restart: unless-stopped

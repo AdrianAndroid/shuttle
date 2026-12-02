@@ -1,0 +1,64 @@
+# shuttle
+
+Lattice 的收集节点。接收 new-api 发来的 OTLP/HTTP，向 Langfuse 与（阶段 3 之后）OpenViking 分发。
+
+它是**旁路**：上游挂了照常回 200，下游挂了只记失败。任何时候都不能让观测把主链路拖死。
+
+## 结构
+
+```
+new-api ──OTLP/HTTP──► :8099 /v1/traces ──┐
+                                          ├─ 解码校验（不重新序列化）
+                                          ├─ 有界队列 2048 ── 2 worker
+                                          │      └─ 满 → dropped++，仍回 200
+                                          └─► :8099 /health   （恒 200，关闭时 503）
+
+浏览器 ──────────────► :8098 /          面板（队列曲线 / 六计数器 / 下游三态 / 实时日志）
+                       :8098 /metrics   Prometheus 文本
+                       :8098 /health    同上
+```
+
+两个端口不能合并：`/v1/traces` 无鉴权，面板要给人看。合在一起意味着任何为了开面板做的反代，都会顺带把无鉴权写入口暴露出去。
+
+## 本地跑
+
+```bash
+go run ./cmd/shuttle            # 默认 :8099 采集、:8098 面板
+go run ./cmd/sendspan           # 发一个最小 span
+open http://127.0.0.1:8098
+```
+
+## 容器
+
+```bash
+cd deploy
+cp shuttle.env.example shuttle.env     # 按需改
+cd compose && docker compose up -d --build
+```
+
+- 镜像两个 target：`dev`（golang + `go run`）、`prod`（静态二进制 + alpine + 非 root）。
+- 健康检查用 `/usr/local/bin/shuttle healthcheck`，镜像里不需要 curl。
+- 构建不依赖代理：`GOPROXY=https://goproxy.cn,direct`，基础镜像走本机 docker 镜像源。
+
+## 环境变量
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `LATTICE_LISTEN` | `:8099` | 采集监听 |
+| `LATTICE_UI_LISTEN` | `:8098` | 面板监听，不得与采集相同 |
+| `LATTICE_UI_TOKEN` | 空 | 非空时面板要求 `Authorization: Bearer <token>`，`/health` 豁免 |
+| `LANGFUSE_OTLP_URL` | 空 | 空则不注册该路，只收不发 |
+| `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` | 空 | 必须同时有或同时无 |
+| `LATTICE_UPSTREAM_TIMEOUT` | `2s` | 单次导出超时 |
+| `LATTICE_QUEUE_SIZE` | `2048` | 队列容量，对齐 OTel SDK 默认 |
+| `LATTICE_WORKERS` | `2` | 并发导出数 |
+| `LATTICE_SHUTDOWN_GRACE` | `5s` | 退出时冲刷在途批次的上限 |
+| `LATTICE_MAX_BODY_BYTES` | `16777216` | 单请求体上限 |
+
+## 契约测试
+
+```bash
+go test ./...
+```
+
+覆盖：405/415/400/200 分支、队列满仍 200、入队不阻塞、关闭时排空不丢、Langfuse 三个头部与 body 逐字节一致、超时生效、健康状态防抖。
