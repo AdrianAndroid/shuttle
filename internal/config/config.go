@@ -24,6 +24,13 @@ type Config struct {
 	LangfusePublicKey string
 	LangfuseSecretKey string
 
+	// OpenVikingURL 为空则该路不注册。写入用 Bearer key，root key 不行。
+	OpenVikingURL    string
+	OpenVikingKey    string
+	OpenVikingPrefix string
+	OpenVikingMode   string
+	OpenVikingWait   bool
+
 	UpstreamTimeout time.Duration
 	QueueSize       int
 	Workers         int
@@ -36,12 +43,16 @@ type Config struct {
 // Load 读取环境变量并校验。
 func Load() (Config, error) {
 	c := Config{
-		Listen:          getenv("LATTICE_LISTEN", ":8099"),
-		UIListen:        getenv("LATTICE_UI_LISTEN", ":8098"),
-		UIToken:         os.Getenv("LATTICE_UI_TOKEN"),
-		LangfuseURL:     os.Getenv("LANGFUSE_OTLP_URL"),
+		Listen:            getenv("LATTICE_LISTEN", ":8099"),
+		UIListen:          getenv("LATTICE_UI_LISTEN", ":8098"),
+		UIToken:           os.Getenv("LATTICE_UI_TOKEN"),
+		LangfuseURL:       os.Getenv("LANGFUSE_OTLP_URL"),
 		LangfusePublicKey: os.Getenv("LANGFUSE_PUBLIC_KEY"),
 		LangfuseSecretKey: os.Getenv("LANGFUSE_SECRET_KEY"),
+		OpenVikingURL:     os.Getenv("OPENVIKING_URL"),
+		OpenVikingKey:     os.Getenv("OPENVIKING_API_KEY"),
+		OpenVikingPrefix:  getenv("OPENVIKING_URI_PREFIX", "viking://resources/lattice/traces"),
+		OpenVikingMode:    getenv("OPENVIKING_PROCESSING_MODE", "vectors_only"),
 	}
 
 	var err error
@@ -78,7 +89,21 @@ func Load() (Config, error) {
 	if (c.LangfusePublicKey == "") != (c.LangfuseSecretKey == "") {
 		return c, fmt.Errorf("LANGFUSE_PUBLIC_KEY 与 LANGFUSE_SECRET_KEY 必须同时设置或同时留空")
 	}
+	if c.OpenVikingURL != "" && c.OpenVikingKey == "" {
+		return c, fmt.Errorf("OPENVIKING_URL 已设置但 OPENVIKING_API_KEY 为空：OpenViking 数据接口需要用户/管理员 key")
+	}
+	if c.OpenVikingMode != "vectors_only" && c.OpenVikingMode != "semantic_and_vectors" {
+		return c, fmt.Errorf("OPENVIKING_PROCESSING_MODE 只能是 vectors_only 或 semantic_and_vectors，当前 %q", c.OpenVikingMode)
+	}
+	if c.OpenVikingWait, err = getbool("OPENVIKING_WAIT", false); err != nil {
+		return c, err
+	}
 	return c, nil
+}
+
+// OpenVikingEnabled 表示是否注册 OpenViking 导出路。
+func (c Config) OpenVikingEnabled() bool {
+	return c.OpenVikingURL != "" && c.OpenVikingKey != ""
 }
 
 // LangfuseEnabled 表示是否注册 Langfuse 导出路。
@@ -127,4 +152,16 @@ func getint64(k string, def int64) (int64, error) {
 		return def, fmt.Errorf("%s=%q 不是合法整数：%w", k, v, err)
 	}
 	return n, nil
+}
+
+func getbool(k string, def bool) (bool, error) {
+	v := os.Getenv(k)
+	if v == "" {
+		return def, nil
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return def, fmt.Errorf("%s=%q 不是合法布尔值：%w", k, v, err)
+	}
+	return b, nil
 }

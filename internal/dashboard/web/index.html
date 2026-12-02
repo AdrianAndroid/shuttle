@@ -112,6 +112,8 @@ async function tick(){
   if(ds.last_ok) parts.push('OK ' + ds.last_ok.slice(11,19));
   if(ds.last_failure) parts.push('失败 ' + ds.last_failure.slice(11,19));
   $('dsTimes').textContent = parts.join(' / ') || '尚无导出记录';
+  const ex = (d.exporters||[]).map(e => `${e.name} ${e.ok}/${e.failed}`).join(' · ');
+  if (ex) $('dsTimes').textContent += ' · 各路 ok/失败: ' + ex;
 
   $('ver').textContent = d.version || 'dev';
   $('up').textContent = d.uptime || '—';

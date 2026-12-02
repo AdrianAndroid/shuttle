@@ -6,7 +6,9 @@ package route
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,6 +16,10 @@ import (
 	"github.com/adrianandroid/lattice/shuttle/internal/health"
 	"github.com/adrianandroid/lattice/shuttle/internal/metrics"
 )
+
+// ErrSkip 表示这一批对该下游无事可做（例如全是与本路无关的 span）。
+// 既不算成功也不算失败，避免把「跳过」记成下游健康信号。
+var ErrSkip = errors.New("skipped")
 
 // Job 是一批待导出的原始负载。
 //
@@ -44,9 +50,19 @@ type Router struct {
 	wg      sync.WaitGroup
 	closing atomic.Bool
 
-	failMu       sync.Mutex
-	failPending  int64
-	lastFailLog  time.Time
+	failMu      sync.Mutex
+	failPending int64
+	lastFailLog time.Time
+
+	statMu sync.Mutex
+	stats  map[string]*ExporterStat
+}
+
+// ExporterStat 是单路下游的累计结果，面板按名字展示。
+type ExporterStat struct {
+	Name   string `json:"name"`
+	OK     int64  `json:"ok"`
+	Failed int64  `json:"failed"`
 }
 
 // New 构造 Router。timeout 是单次导出超时，grace 是关闭时的冲刷上限。
@@ -67,6 +83,10 @@ func New(
 		timeout:   timeout,
 		grace:     grace,
 		log:       log,
+		stats:     make(map[string]*ExporterStat, len(exporters)),
+	}
+	for _, e := range exporters {
+		r.stats[e.Name()] = &ExporterStat{Name: e.Name()}
 	}
 	for i := 0; i < workers; i++ {
 		r.wg.Add(1)
@@ -117,15 +137,47 @@ func (r *Router) dispatch(j Job) {
 		ctx, cancel := context.WithTimeout(context.Background(), r.timeout)
 		err := e.Export(ctx, j)
 		cancel()
+		if errors.Is(err, ErrSkip) {
+			continue
+		}
 		if err != nil {
 			r.counters.ForwardedFailed.Add(1)
+			r.bumpStat(e.Name(), false)
 			r.tracker.Failure()
 			r.logFailure(e.Name(), err)
 			continue
 		}
 		r.counters.ForwardedOK.Add(1)
+		r.bumpStat(e.Name(), true)
 		r.tracker.Success()
 	}
+}
+
+func (r *Router) bumpStat(name string, ok bool) {
+	r.statMu.Lock()
+	defer r.statMu.Unlock()
+	st := r.stats[name]
+	if st == nil {
+		st = &ExporterStat{Name: name}
+		r.stats[name] = st
+	}
+	if ok {
+		st.OK++
+	} else {
+		st.Failed++
+	}
+}
+
+// ExporterStats 返回各路的累计结果，顺序按名字稳定排序。
+func (r *Router) ExporterStats() []ExporterStat {
+	r.statMu.Lock()
+	defer r.statMu.Unlock()
+	out := make([]ExporterStat, 0, len(r.stats))
+	for _, st := range r.stats {
+		out = append(out, *st)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
 }
 
 // logFailure 做限速：每 30 秒最多一条，带累计值。

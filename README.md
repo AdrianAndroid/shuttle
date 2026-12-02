@@ -49,6 +49,11 @@ cd compose && docker compose up -d --build
 | `LATTICE_UI_TOKEN` | 空 | 非空时面板要求 `Authorization: Bearer <token>`，`/health` 豁免 |
 | `LANGFUSE_OTLP_URL` | 空 | 空则不注册该路，只收不发 |
 | `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` | 空 | 必须同时有或同时无 |
+| `OPENVIKING_URL` | 空 | OpenViking 基址，如 `http://192.168.2.2:1933`；空则不注册该路 |
+| `OPENVIKING_API_KEY` | 空 | 用户/管理员 key；root key 不能访问数据接口 |
+| `OPENVIKING_URI_PREFIX` | `viking://resources/lattice/traces` | 每条 span 落成一份资源的根 |
+| `OPENVIKING_PROCESSING_MODE` | `vectors_only` | `vectors_only` 或 `semantic_and_vectors` |
+| `OPENVIKING_WAIT` | `false` | 是否同步等 OpenViking 处理完 |
 | `LATTICE_UPSTREAM_TIMEOUT` | `2s` | 单次导出超时 |
 | `LATTICE_QUEUE_SIZE` | `2048` | 队列容量，对齐 OTel SDK 默认 |
 | `LATTICE_WORKERS` | `2` | 并发导出数 |

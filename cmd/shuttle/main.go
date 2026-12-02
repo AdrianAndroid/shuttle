@@ -69,6 +69,18 @@ func run() error {
 		log.Info("未配置 Langfuse 端点，只接收不转发")
 	}
 
+	// 第二路：同一条 span 另存一份到 OpenViking，供语义检索。
+	// 两路互相独立：一路失败只计数，不影响另一路，也不影响响应。
+	if cfg.OpenVikingEnabled() {
+		exporters = append(exporters, export.NewOpenViking(
+			cfg.OpenVikingURL, cfg.OpenVikingKey, cfg.OpenVikingPrefix,
+			cfg.OpenVikingMode, cfg.OpenVikingWait, cfg.UpstreamTimeout))
+		log.Info("已注册 OpenViking 导出", "url", cfg.OpenVikingURL,
+			"prefix", cfg.OpenVikingPrefix, "mode", cfg.OpenVikingMode)
+	} else {
+		log.Info("未配置 OpenViking 端点，该路不导出")
+	}
+
 	router := route.New(cfg.QueueSize, cfg.Workers, exporters, tracker, counters,
 		cfg.UpstreamTimeout, cfg.ShutdownGrace, log)
 
