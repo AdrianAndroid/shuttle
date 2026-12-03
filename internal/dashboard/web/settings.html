@@ -63,6 +63,7 @@
 <header>
   <h1>shuttle · 设置</h1>
   <span class="pill"><a href="/">← 返回面板</a></span>
+  <span class="pill"><a href="/usage.html">📊 用量</a></span>
   <span class="pill" style="margin-left:auto">运行期策略 · 保存即生效</span>
 </header>
 
@@ -83,6 +84,22 @@
           <button id="rotateToken" class="danger">重置令牌</button>
         </div>
         <div class="hint" id="tokenState">未填写：仅可查看</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 用量同步 -->
+  <div class="card wide">
+    <div class="row">
+      <div style="flex:1">
+        <h2>用量同步</h2>
+        <p class="desc">从 new-api 的日志补拉上一段时间的 token 消耗，补齐实时埋点可能漏掉的请求。每天 03:10 自动同步前一天。</p>
+      </div>
+      <div style="min-width:260px;text-align:right">
+        <div class="hint" id="usageSyncState">读取中…</div>
+        <div class="row end" style="margin-top:8px">
+          <button id="usageSyncBtn">立即同步</button>
+        </div>
       </div>
     </div>
   </div>
@@ -204,6 +221,35 @@
 const $ = id => document.getElementById(id);
 let view = null;
 let ovDetail = null;
+
+async function refreshUsageSync(){
+  try{
+    const r = await fetch('/api/usage/status', {cache:'no-store'});
+    const d = await r.json();
+    const s = d.sync || {};
+    const el = $('usageSyncState');
+    if(!s.configured){ el.textContent = '未配置同步地址或令牌'; $('usageSyncBtn').disabled = true; return; }
+    $('usageSyncBtn').disabled = !!s.running;
+    if(s.running){ el.textContent = '同步中…'; return; }
+    if(s.last_error){ el.textContent = '上次同步失败：' + s.last_error; return; }
+    if(s.last_at){
+      el.textContent = '上次同步 ' + new Date(s.last_at*1000).toLocaleString() +
+        ' · 新增 ' + (s.added||0) + ' 条';
+    }else{
+      el.textContent = '尚未同步过';
+    }
+  }catch(e){ $('usageSyncState').textContent = '状态读取失败'; }
+}
+
+$('usageSyncBtn').addEventListener('click', async () => {
+  if(!token()){ $('usageSyncState').textContent = '先填写写令牌'; return; }
+  $('usageSyncBtn').disabled = true;
+  try{
+    const r = await fetch('/api/usage/sync', {method:'POST', headers:{'X-Write-Token': token()}});
+    if(!r.ok){ const d = await r.json().catch(()=>({})); $('usageSyncState').textContent = d.message || '同步失败'; return; }
+  }catch(e){ $('usageSyncState').textContent = '同步请求失败'; }
+  setTimeout(refreshUsageSync, 1500);
+});
 
 function token(){ return sessionStorage.getItem('shuttle_write_token') || ''; }
 
@@ -485,6 +531,7 @@ $('lfReset').onclick = ()=>reset('langfuse');
 
 if(token()){ $('token').value = token(); $('tokenState').textContent='已记住（仅本标签页有效）'; }
 load();
+refreshUsageSync();
 setInterval(loadSnapshot, 5000);
 </script>
 </body>

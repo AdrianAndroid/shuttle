@@ -30,6 +30,7 @@ import (
 	"github.com/adrianandroid/lattice/shuttle/internal/route"
 	"github.com/adrianandroid/lattice/shuttle/internal/server"
 	"github.com/adrianandroid/lattice/shuttle/internal/settings"
+	"github.com/adrianandroid/lattice/shuttle/internal/usage"
 	"github.com/adrianandroid/lattice/shuttle/internal/version"
 )
 
@@ -93,11 +94,26 @@ func run() error {
 	router := route.New(cfg.QueueSize, cfg.Workers, exporters, counters,
 		cfg.UpstreamTimeout, cfg.ShutdownGrace, log)
 
+	// 用量统计：按天 JSONL 落盘，独立于 new-api 的日志生命周期（openspec 016）。
+	usageStore, err := usage.New(cfg.DataDir, log)
+	if err != nil {
+		return fmt.Errorf("初始化用量统计失败: %w", err)
+	}
+	defer usageStore.Close()
+
+	syncer := &usage.Syncer{
+		BaseURL: cfg.UsageSyncURL,
+		Token:   cfg.UsageSyncToken,
+		Store:   usageStore,
+		Log:     log,
+	}
+	(&usage.Scheduler{Syncer: syncer, Log: log}).Start(context.Background())
+
 	// 到达流水：按消息追加的定长环形，满了覆盖最老的（openspec 010）。
 	arrivalRing := arrivals.New(arrivals.DefaultCapacity)
 
-	dash := dashboard.New(counters, router, router.Tracker("langfuse"), ring, version.String(), store, arrivalRing)
-	srv := server.New(cfg, log, counters, router, dash, arrivalRing)
+	dash := dashboard.New(counters, router, router.Tracker("langfuse"), ring, version.String(), store, arrivalRing, usageStore, syncer)
+	srv := server.New(cfg, log, counters, router, dash, arrivalRing, usageStore)
 	srv.Start()
 
 	sig := make(chan os.Signal, 1)

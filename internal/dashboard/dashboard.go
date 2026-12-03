@@ -25,6 +25,7 @@ import (
 	"github.com/adrianandroid/lattice/shuttle/internal/metrics"
 	"github.com/adrianandroid/lattice/shuttle/internal/route"
 	"github.com/adrianandroid/lattice/shuttle/internal/settings"
+	"github.com/adrianandroid/lattice/shuttle/internal/usage"
 )
 
 //go:embed web
@@ -53,11 +54,13 @@ type Server struct {
 	version  string
 	store    *settings.Store
 	arrivals *arrivals.Ring
+	usage    *usage.Store
+	syncer   *usage.Syncer
 }
 
 // New 创建面板。每秒采样一次，保留 300 点（5 分钟）；
 // 另持有到达流水环形（按消息追加，见 openspec 010）。
-func New(c *metrics.Counters, r *route.Router, t *health.Tracker, logs *logbuf.Ring, version string, store *settings.Store, arr *arrivals.Ring) *Server {
+func New(c *metrics.Counters, r *route.Router, t *health.Tracker, logs *logbuf.Ring, version string, store *settings.Store, arr *arrivals.Ring, usageStore *usage.Store, syncer *usage.Syncer) *Server {
 	s := &Server{
 		samples:  make([]Sample, 0, 300),
 		capacity: 300,
@@ -68,6 +71,8 @@ func New(c *metrics.Counters, r *route.Router, t *health.Tracker, logs *logbuf.R
 		version:  version,
 		store:    store,
 		arrivals: arr,
+		usage:    usageStore,
+		syncer:   syncer,
 	}
 	go s.sampleLoop()
 	return s
@@ -115,6 +120,10 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/settings/probe", s.handleProbe)
 	mux.HandleFunc("GET /api/settings/audit", s.handleAudit)
 	mux.HandleFunc("POST /api/settings/write-token", s.handleRotateToken)
+
+	mux.HandleFunc("GET /api/usage", s.handleUsage)
+	mux.HandleFunc("POST /api/usage/sync", s.handleUsageSync)
+	mux.HandleFunc("GET /api/usage/status", s.handleUsageStatus)
 }
 
 func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {

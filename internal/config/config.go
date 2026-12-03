@@ -39,6 +39,11 @@ type Config struct {
 	// MaxBodyBytes 限制单个 OTLP 请求体，防止一个超大 body 吃满内存。
 	MaxBodyBytes int64
 
+	// UsageSyncURL / UsageSyncToken 指向 new-api 的用量导出接口；
+	// 任一为空则同步按钮禁用、每日任务不跑（实时埋点仍然工作）。
+	UsageSyncURL   string
+	UsageSyncToken string
+
 	// DataDir 是运行期策略（settings.json / audit.jsonl）的落盘目录。
 	// 容器里必须挂可写卷：compose 是 read_only 的。
 	DataDir string
@@ -58,6 +63,8 @@ func Load() (Config, error) {
 		OpenVikingPrefix:  getenv("OPENVIKING_URI_PREFIX", "viking://resources/lattice/traces"),
 		OpenVikingMode:    getenv("OPENVIKING_PROCESSING_MODE", "vectors_only"),
 		DataDir:           getenv("LATTICE_DATA_DIR", "data"),
+		UsageSyncURL:      os.Getenv("LATTICE_USAGE_SYNC_URL"),
+		UsageSyncToken:    os.Getenv("LATTICE_USAGE_SYNC_TOKEN"),
 	}
 
 	var err error

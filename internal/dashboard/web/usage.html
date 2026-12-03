@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<title>shuttle · 用量</title>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#171a21; --line:#242a35; --fg:#e6e9ef; --dim:#8b93a7;
+    --ok:#3ddc97; --warn:#f5b83d; --bad:#ff5f56; --accent:#5b9dff;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);
+    font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB",sans-serif}
+  header{display:flex;align-items:center;gap:16px;padding:16px 20px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+  header h1{font-size:16px;margin:0;font-weight:600;letter-spacing:.5px}
+  header nav{display:flex;gap:14px;margin-left:auto;font-size:13px}
+  header nav a{color:var(--dim);text-decoration:none}
+  header nav a.on{color:var(--accent)}
+  .pill{font-size:12px;color:var(--dim);border:1px solid var(--line);border-radius:999px;padding:2px 10px}
+  main{padding:20px;display:grid;gap:16px;grid-template-columns:repeat(4,1fr)}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+  .card .label{color:var(--dim);font-size:12px;margin-bottom:6px}
+  .card .value{font-size:24px;font-variant-numeric:tabular-nums;font-weight:600}
+  .card .sub{color:var(--dim);font-size:12px;margin-top:4px;min-height:16px}
+  .wide{grid-column:span 4}
+  .half{grid-column:span 2}
+  .row{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:10px;flex-wrap:wrap}
+  .row h2{font-size:13px;margin:0;font-weight:600;color:var(--dim);letter-spacing:.5px}
+  input[type=month], input[type=text]{background:#0b0d11;color:var(--fg);border:1px solid var(--line);
+    border-radius:8px;padding:6px 8px;font-size:13px}
+  button{background:#1e2430;color:var(--fg);border:1px solid var(--line);border-radius:8px;
+    padding:6px 12px;font-size:13px;cursor:pointer}
+  button:hover{border-color:#33415c}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  button.primary{background:#20304d;border-color:#2b4470}
+  .rk{display:flex;flex-direction:column;gap:8px}
+  .rk .item{display:grid;grid-template-columns:1fr auto;gap:4px 10px;font-size:13px}
+  .rk .bar{grid-column:span 2;height:6px;border-radius:4px;background:#0b0d11;overflow:hidden}
+  .rk .bar i{display:block;height:100%;background:linear-gradient(90deg,#5b9dff,#3ddc97)}
+  .rk .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .rk .val{color:var(--dim);font-variant-numeric:tabular-nums}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:right;padding:7px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+  th{color:var(--dim);font-weight:600;font-size:12px;cursor:pointer;user-select:none}
+  th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
+  tbody tr:hover{background:#1b2030}
+  .tag{font-size:10.5px;color:var(--warn);border:1px solid #3a3320;border-radius:4px;padding:0 4px;margin-left:4px}
+  .muted{color:var(--dim);font-size:12px}
+  details summary{cursor:pointer;color:var(--dim);font-size:13px;margin-bottom:8px}
+  .empty{padding:24px;text-align:center;color:var(--dim)}
+  @media(max-width:900px){main{grid-template-columns:repeat(2,1fr)} .wide,.half{grid-column:span 2}}
+</style>
+</head>
+<body>
+<header>
+  <h1>shuttle</h1>
+  <span class="pill" id="rangePill">—</span>
+  <span class="pill" id="syncPill">同步未配置</span>
+  <nav>
+    <a href="/">面板</a>
+    <a href="/usage.html" class="on">用量</a>
+    <a href="/settings.html">设置</a>
+  </nav>
+</header>
+
+<main>
+  <div class="card wide">
+    <div class="row">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <span class="muted">月份</span>
+        <input type="month" id="from">
+        <span class="muted">至</span>
+        <input type="month" id="to">
+        <button id="btnThis">本月</button>
+        <button id="btnLast">上月</button>
+        <button id="btnYear">今年</button>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <span class="muted" id="syncHint"></span>
+        <button id="btnSync" class="primary">立即同步</button>
+      </div>
+    </div>
+    <div class="muted" id="note">额度为 new-api 内部计价单位（quota），不是上游账单金额；输入 token 含缓存命中。</div>
+  </div>
+
+  <div class="card"><div class="label">请求（按 request_id）</div><div class="value" id="tReq">0</div><div class="sub" id="tCalls"></div></div>
+  <div class="card"><div class="label">输入 token</div><div class="value" id="tIn">0</div><div class="sub"></div></div>
+  <div class="card"><div class="label">输出 token</div><div class="value" id="tOut">0</div><div class="sub" id="tUnknown"></div></div>
+  <div class="card"><div class="label">额度</div><div class="value" id="tQuota">0</div><div class="sub">quota 原值</div></div>
+
+  <div class="card half">
+    <div class="row"><h2>渠道排行</h2><span class="pill" id="chCount">—</span></div>
+    <div class="rk" id="rkChannels"></div>
+  </div>
+
+  <div class="card half">
+    <div class="row"><h2>模型排行 · 仅 chat</h2><span class="pill" id="mCount">—</span></div>
+    <div class="rk" id="rkModels"></div>
+  </div>
+
+  <div class="card wide">
+    <div class="row"><h2>渠道 × 模型</h2><span class="pill" id="pairCount">—</span></div>
+    <table>
+      <thead><tr>
+        <th data-k="channel">渠道</th>
+        <th data-k="model">请求模型</th>
+        <th data-k="upstream">上游模型</th>
+        <th data-k="requests">请求</th>
+        <th data-k="calls">调用</th>
+        <th data-k="input">输入</th>
+        <th data-k="output">输出</th>
+        <th data-k="unknown">输出未知</th>
+        <th data-k="quota">额度</th>
+        <th data-k="share">占比</th>
+      </tr></thead>
+      <tbody id="pairs"></tbody>
+    </table>
+    <div class="empty" id="pairsEmpty" style="display:none">这个区间还没有数据</div>
+  </div>
+
+  <div class="card wide">
+    <details id="nonChatBox">
+      <summary>非 chat 消耗（embedding / 图像 / 视频 / 语音） · <span id="nonChatCount">0</span> 项</summary>
+      <table>
+        <thead><tr><th>渠道 · 模型</th><th>请求</th><th>调用</th><th>输入</th><th>输出</th><th>额度</th></tr></thead>
+        <tbody id="nonChat"></tbody>
+      </table>
+    </details>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const fmt = n => (n||0).toLocaleString('en-US');
+const compact = n => {
+  n = n || 0;
+  if (n >= 1e9) return (n/1e9).toFixed(2) + 'B';
+  if (n >= 1e6) return (n/1e6).toFixed(2) + 'M';
+  if (n >= 1e3) return (n/1e3).toFixed(1) + 'K';
+  return String(n);
+};
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function token(){ return sessionStorage.getItem('shuttle_write_token') || ''; }
+
+function thisMonth(){ const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0'); }
+function shiftMonth(m, delta){
+  const [y, mm] = m.split('-').map(Number);
+  const d = new Date(y, mm - 1 + delta, 1);
+  return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0');
+}
+
+let sortKey = 'quota', sortAsc = false;
+let lastData = null;
+
+async function load(){
+  const from = $('from').value || thisMonth();
+  const to = $('to').value || from;
+  $('rangePill').textContent = from + ' ~ ' + to;
+  let d;
+  try{
+    const r = await fetch('/api/usage?from=' + encodeURIComponent(from) + '&to=' + encodeURIComponent(to), {cache:'no-store'});
+    d = await r.json();
+    if(!r.ok) throw new Error(d.message || ('HTTP ' + r.status));
+  }catch(e){
+    $('pairsEmpty').style.display = 'block';
+    $('pairsEmpty').textContent = '查询失败：' + e.message;
+    return;
+  }
+  lastData = d;
+  render(d);
+}
+
+function render(d){
+  const t = d.totals || {};
+  $('tReq').textContent = fmt(t.requests);
+  $('tCalls').textContent = '上游调用 ' + fmt(t.calls) + ' 次';
+  $('tIn').textContent = compact(t.input_tokens);
+  $('tOut').textContent = compact(t.output_tokens);
+  $('tUnknown').textContent = t.unknown_output ? (fmt(t.unknown_output) + ' 次输出未知') : '';
+  $('tQuota').textContent = compact(t.quota);
+
+  renderRank('rkChannels', d.by_channel || [], t.quota || 0);
+  renderRank('rkModels', d.by_model || [], t.quota || 0);
+  $('chCount').textContent = (d.by_channel || []).length + ' 个渠道';
+  $('mCount').textContent = (d.by_model || []).length + ' 个模型';
+
+  renderPairs(d.by_pair || [], t.quota || 0);
+  $('pairCount').textContent = (d.by_pair || []).length + ' 组';
+
+  const nc = d.non_chat || [];
+  $('nonChatCount').textContent = nc.length;
+  $('nonChat').innerHTML = nc.map(b => '<tr><td>' + esc(b.name) + '</td><td>' + fmt(b.requests) +
+    '</td><td>' + fmt(b.calls) + '</td><td>' + compact(b.input_tokens) + '</td><td>' +
+    compact(b.output_tokens) + '</td><td>' + compact(b.quota) + '</td></tr>').join('');
+  if(nc.length === 0){ $('nonChat').innerHTML = '<tr><td colspan="6" class="muted">区间内没有非 chat 消耗</td></tr>'; }
+}
+
+function bar(name, value, share){
+  return '<div class="item"><div class="nm" title="' + esc(name) + '">' + esc(name) +
+    '</div><div class="val">' + compact(value) + ' · ' + (share*100).toFixed(1) + '%</div>' +
+    '<div class="bar"><i style="width:' + Math.max(share*100, 1).toFixed(1) + '%"></i></div></div>';
+}
+
+function renderRank(id, list, totalQuota){
+  const el = $(id);
+  if(!list.length){ el.innerHTML = '<div class="empty">区间内没有数据</div>'; return; }
+  el.innerHTML = list.slice(0, 10).map(b => {
+    const share = totalQuota > 0 ? (b.quota / totalQuota) : 0;
+    const name = b.name + (b.unknown_output ? '  (' + fmt(b.unknown_output) + ' 次输出未知)' : '');
+    return bar(name, b.quota, share);
+  }).join('');
+}
+
+function renderPairs(list, totalQuota){
+  const rows = list.slice().sort((a, b) => {
+    const pick = (o) => ({
+      channel: o.channel, model: o.model, upstream: o.upstream,
+      requests: o.requests, calls: o.calls, input: o.input_tokens,
+      output: o.output_tokens, unknown: o.unknown_output, quota: o.quota,
+      share: totalQuota ? o.quota / totalQuota : 0,
+    })[sortKey];
+    const x = pick(a), y = pick(b);
+    if(typeof x === 'string') return sortAsc ? x.localeCompare(y) : y.localeCompare(x);
+    return sortAsc ? x - y : y - x;
+  });
+  $('pairsEmpty').style.display = rows.length ? 'none' : 'block';
+  $('pairs').innerHTML = rows.map(p => {
+    const share = totalQuota ? (p.quota / totalQuota * 100) : 0;
+    const tag = p.auto_route ? '<span class="tag">自动路由</span>' : '';
+    const unknownCls = p.unknown_output ? '' : ' class="muted"';
+    return '<tr><td>' + esc(p.channel) + '</td><td>' + esc(p.model) + tag + '</td><td class="muted">' +
+      esc(p.upstream || '—') + '</td><td>' + fmt(p.requests) + '</td><td>' + fmt(p.calls) +
+      '</td><td>' + compact(p.input_tokens) + '</td><td>' + compact(p.output_tokens) +
+      '</td><td' + unknownCls + '>' + fmt(p.unknown_output) + '</td><td>' + compact(p.quota) +
+      '</td><td>' + share.toFixed(2) + '%</td></tr>';
+  }).join('');
+}
+
+document.querySelectorAll('th[data-k]').forEach(th => {
+  th.addEventListener('click', () => {
+    const k = th.dataset.k;
+    if(k === sortKey){ sortAsc = !sortAsc; } else { sortKey = k; sortAsc = false; }
+    if(lastData) renderPairs(lastData.by_pair || [], (lastData.totals||{}).quota || 0);
+  });
+});
+
+async function syncStatus(){
+  try{
+    const r = await fetch('/api/usage/status', {cache:'no-store'});
+    const d = await r.json();
+    const s = d.sync || {};
+    if(!s.configured){
+      $('syncPill').textContent = '同步未配置';
+      $('syncPill').style.color = 'var(--warn)';
+      $('btnSync').disabled = true;
+      $('syncHint').textContent = '需要配置 LATTICE_USAGE_SYNC_URL / TOKEN';
+      return;
+    }
+    $('btnSync').disabled = !!s.running;
+    if(s.running){ $('syncPill').textContent = '同步中…'; return; }
+    if(s.last_error){ $('syncPill').textContent = '上次同步失败'; $('syncPill').style.color = 'var(--bad)'; }
+    else if(s.last_at){ $('syncPill').textContent = '上次同步 ' + new Date(s.last_at*1000).toLocaleString(); $('syncPill').style.color = ''; }
+    else { $('syncPill').textContent = '尚未同步过'; }
+    $('syncHint').textContent = s.store_dropped
+      ? ('写入丢弃 ' + s.store_dropped + ' 条')
+      : (s.earliest ? ('源数据最早 ' + new Date(s.earliest*1000).toLocaleDateString()) : '');
+  }catch(e){ /* 忽略 */ }
+}
+
+$('btnSync').addEventListener('click', async () => {
+  if(!token()){
+    $('syncHint').textContent = '先去设置页填写令牌';
+    return;
+  }
+  $('btnSync').disabled = true;
+  try{
+    const r = await fetch('/api/usage/sync', {method:'POST', headers:{'X-Write-Token': token()}});
+    const d = await r.json();
+    if(!r.ok){ $('syncHint').textContent = d.message || ('同步失败 ' + r.status); return; }
+  }catch(e){ $('syncHint').textContent = '同步请求失败'; }
+  setTimeout(async () => { await syncStatus(); await load(); }, 1500);
+});
+
+$('btnThis').addEventListener('click', () => {
+  const m = thisMonth();
+  $('from').value = m; $('to').value = m; load();
+});
+$('btnLast').addEventListener('click', () => {
+  const m = shiftMonth(thisMonth(), -1);
+  $('from').value = m; $('to').value = m; load();
+});
+$('btnYear').addEventListener('click', () => {
+  const y = String(new Date().getFullYear());
+  $('from').value = y + '-01'; $('to').value = thisMonth(); load();
+});
+$('from').addEventListener('change', load);
+$('to').addEventListener('change', load);
+
+(function init(){
+  const m = thisMonth();
+  $('from').value = m;
+  $('to').value = m;
+  load();
+  syncStatus();
+  setInterval(syncStatus, 10000);
+})();
+</script>
+</body>
+</html>

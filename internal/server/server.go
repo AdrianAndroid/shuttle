@@ -22,6 +22,7 @@ import (
 	"github.com/adrianandroid/lattice/shuttle/internal/ingest"
 	"github.com/adrianandroid/lattice/shuttle/internal/metrics"
 	"github.com/adrianandroid/lattice/shuttle/internal/route"
+	"github.com/adrianandroid/lattice/shuttle/internal/usage"
 	"github.com/adrianandroid/lattice/shuttle/internal/version"
 )
 
@@ -49,6 +50,7 @@ func New(
 	router *route.Router,
 	dash *dashboard.Server,
 	arrivals *arrivals.Ring,
+	usageStore *usage.Store,
 ) *Server {
 	s := &Server{
 		cfg:       cfg,
@@ -65,6 +67,7 @@ func New(
 		Router:   router,
 		Counters: counters,
 		Arrivals: arrivals,
+		Usage:    usageStore,
 		MaxBody:  cfg.MaxBodyBytes,
 		Log:      log,
 	}
