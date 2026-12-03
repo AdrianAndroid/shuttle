@@ -67,10 +67,38 @@ func TestSnapshotIsCopy(t *testing.T) {
 	}
 }
 
-func TestPreviewPlainText(t *testing.T) {
-	got := PreviewOf([]byte(`{"model":"ark-code-latest"}`), 40)
-	if got != `{"model":"ark-code-latest"}` {
-		t.Fatalf("JSON 应原样保留，得到 %q", got)
+func TestPreviewJSONFields(t *testing.T) {
+	// 普通 JSON：按字段挑，不吐样板结构
+	got := PreviewOf([]byte(`{"model":"ark-code-latest","user_id":"u-1"}`), 80)
+	if got != "model=ark-code-latest · user_id=u-1" {
+		t.Fatalf("JSON 应压成字段摘要，得到 %q", got)
+	}
+}
+
+func TestPreviewOTLPAttributes(t *testing.T) {
+	// new-api 真实发的是这种 OTLP JSON：字段名藏在 attribute 的 "key" 里
+	body := []byte(`{"resourceSpans":[{"resource":{"attributes":[
+		{"key":"service.name","value":{"stringValue":"new-api"}},
+		{"key":"service.version","value":{"stringValue":"v1.0.0"}}]},
+		"scopeSpans":[{"spans":[{"name":"chat","attributes":[
+		{"key":"gen_ai.request.model","value":{"stringValue":"ark-code-latest"}},
+		{"key":"session.id","value":{"stringValue":"demo-1"}}]}]}]}]}`)
+	got := PreviewOf(body, 200)
+	for _, want := range []string{"service.name=new-api", "span=chat", "gen_ai.request.model=ark-code-latest", "session.id=demo-1"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("应包含 %q，得到 %q", want, got)
+		}
+	}
+	if strings.Contains(got, "resourceSpans") || strings.Contains(got, `{"`) {
+		t.Fatalf("不应再吐 JSON 样板，得到 %q", got)
+	}
+}
+
+func TestPreviewJSONFallsBackToRuns(t *testing.T) {
+	// 字段都不在关注列表里：退回可读段，总比整段样板强
+	got := PreviewOf([]byte(`{"foo":"hello-world"}`), 80)
+	if got == "" {
+		t.Fatal("兜底不应为空")
 	}
 }
 

@@ -40,10 +40,11 @@
   #tip{position:fixed;left:0;top:0;z-index:50;display:none;pointer-events:none;
     background:#0b0d11;border:1px solid var(--line);border-radius:8px;padding:8px 10px;
     font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--fg);
-    box-shadow:0 8px 28px rgba(0,0,0,.55);white-space:nowrap;max-width:380px}
+    box-shadow:0 8px 28px rgba(0,0,0,.55);white-space:nowrap;max-width:min(560px,86vw)}
   #tip .k{color:var(--dim)}
-  #tip .body{white-space:pre-wrap;word-break:break-all;margin-top:6px;padding-top:6px;
-    border-top:1px dashed var(--line);color:#b9c4d8;font-size:11px;line-height:1.5}
+  #tip .body{white-space:pre-wrap;word-break:break-word;margin-top:6px;padding-top:6px;
+    border-top:1px dashed var(--line);color:#c3ccdd;font-size:11.5px;line-height:1.55}
+  #tip .body .lb{color:var(--dim);font-size:10.5px;margin-bottom:3px}
   @media(max-width:900px){main{grid-template-columns:repeat(2,1fr)} .wide,.wide.half{grid-column:span 2}}
 </style>
 </head>
@@ -382,7 +383,7 @@ function bindHover(){
         `<span class="k">到达　</span>${fullTime(it.t)}`,
         `<span class="k">大小　</span>${fmtBytes(it.bytes)}（${it.bytes} B）`,
         `<span class="k">到达时队列</span> ${it.queue}`,
-        `<div class="body">${it.preview ? esc(it.preview) : '（body 里没有可读文本）'}</div>`
+        `<div class="body"><div class="lb">消息体</div>${it.preview ? esc(it.preview) : '（没有可读文本）'}</div>`
       ]);
     });
     sc.addEventListener('mouseleave', ()=>{
@@ -407,7 +408,7 @@ function bindHover(){
         `<span class="k">到达　</span>${fullTime(g.t)}`,
         `<span class="k">距上一条</span> ${g.sec.toFixed(2)} 秒`,
         `<span class="k">本条大小</span> ${fmtBytes(g.bytes)}`,
-        `<div class="body">${g.preview ? esc(g.preview) : '（body 里没有可读文本）'}</div>`
+        `<div class="body"><div class="lb">消息体</div>${g.preview ? esc(g.preview) : '（没有可读文本）'}</div>`
       ]);
     });
     gc.addEventListener('mouseleave', ()=>{
