@@ -21,7 +21,7 @@ import (
 const DefaultCapacity = 1000
 
 // PreviewMax 是单条 body 片段的最大字符数。
-const PreviewMax = 320
+const PreviewMax = 520
 
 // Sample 是一条到达记录。T 为毫秒时间戳，Queue 是这一批进来那一刻的队列深度，
 // Preview 是 body 的可读片段（见 PreviewOf），只为让人在面板上看懂"这是什么"。
@@ -131,9 +131,18 @@ func jsonDigest(body []byte) string {
 	var pairs []jsonPair
 	walkJSON(v, "", "", &pairs)
 
+	var promptRaw, answerRaw string
 	var parts []string
 	seen := map[string]bool{}
 	for _, p := range pairs {
+		switch p.k {
+		case "lattice.request_body":
+			promptRaw = p.v
+			continue
+		case "lattice.response_body":
+			answerRaw = p.v
+			continue
+		}
 		key := strings.ToLower(p.k)
 		if !attrKeys[key] {
 			continue
@@ -159,7 +168,17 @@ func jsonDigest(body []byte) string {
 			break
 		}
 	}
-	return strings.Join(parts, " · ")
+	// 正文镜像优先：用户要的是「这条到底聊了什么」，元数据只是配菜。
+	// 顺序固定成「提问 → 回答 → 元数据」：前两项是用户真正想看的，
+	// 万一超长被截，宁可截掉后面的 model/scope。
+	head := make([]string, 0, 2)
+	if q := promptOf(promptRaw); q != "" {
+		head = append(head, "提问="+q)
+	}
+	if a := answerOf(answerRaw); a != "" {
+		head = append(head, "回答="+a)
+	}
+	return strings.Join(append(head, parts...), " · ")
 }
 
 // walkJSON 深度优先收集 (字段名, 标量值)。
@@ -250,6 +269,137 @@ func printableRuns(body []byte) string {
 // clip 按 rune 截断，追加省略号。
 func clip(s string, max int) string {
 	if rs := []rune(s); len(rs) > max {
+		return string(rs[:max]) + "…"
+	}
+	return s
+}
+
+// promptOf 从请求体镜像里挑出「人说的话」：最后一条 role=user 的 content。
+//
+// 兼容两种写法：content 是字符串（常见），或 content 是 [{type:"text",text:"…"}]
+// 数组（多模态请求）。挑不出来就返回空，浮层不显示这一项，不编造。
+func promptOf(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	var req struct {
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+		Prompt string `json:"prompt"`
+	}
+	if err := json.Unmarshal([]byte(raw), &req); err != nil {
+		return ""
+	}
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		m := req.Messages[i]
+		if m.Role != "" && m.Role != "user" {
+			continue
+		}
+		if s := contentText(m.Content); s != "" {
+			return oneLine(s, 120)
+		}
+	}
+	return oneLine(req.Prompt, 120)
+}
+
+// answerOf 从响应镜像里挑出「模型说的话」。
+//
+// 非流式是 JSON（choices[0].message.content）；流式是 SSE，每个 data: 里
+// 带一小段 delta.content，要拼起来。两种都认，认不出就返回空。
+func answerOf(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if strings.Contains(raw, "data:") {
+		var b, think strings.Builder
+		for _, line := range strings.Split(raw, "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if payload == "" || payload == "[DONE]" {
+				continue
+			}
+			var chunk struct {
+				Choices []struct {
+					Delta struct {
+						Content          string `json:"content"`
+						ReasoningContent string `json:"reasoning_content"`
+					} `json:"delta"`
+				} `json:"choices"`
+			}
+			if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+				continue
+			}
+			for _, c := range chunk.Choices {
+				b.WriteString(c.Delta.Content)
+				think.WriteString(c.Delta.ReasoningContent)
+			}
+			if b.Len() > 400 || think.Len() > 600 {
+				break
+			}
+		}
+		// 推理模型先吐 reasoning_content、再吐 content。有正文就只显示正文，
+		// 正文都没来（被 token 上限截断、或纯思考）才退回思考过程。
+		if b.Len() > 0 {
+			return oneLine(b.String(), 160)
+		}
+		return oneLine(think.String(), 160)
+	}
+	var resp struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+			Text string `json:"text"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		return ""
+	}
+	for _, c := range resp.Choices {
+		if c.Message.Content != "" {
+			return oneLine(c.Message.Content, 140)
+		}
+		if c.Text != "" {
+			return oneLine(c.Text, 140)
+		}
+	}
+	return ""
+}
+
+// contentText 取 content 字段的文本，字符串和分段数组都认。
+func contentText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &parts); err != nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, p := range parts {
+		b.WriteString(p.Text)
+	}
+	return b.String()
+}
+
+// oneLine 压成一行并按 rune 截断——浮层是单行排版，换行会把高度顶爆。
+func oneLine(s string, max int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	rs := []rune(s)
+	if len(rs) > max {
 		return string(rs[:max]) + "…"
 	}
 	return s
