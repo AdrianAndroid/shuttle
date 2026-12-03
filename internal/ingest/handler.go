@@ -77,7 +77,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 到达流水：一批一条。写入是定长环形内的一次拷贝，纳秒级，
 	// 不分配、不 IO、不丢样，对上游 p50 无可见影响（见 openspec 010）。
 	if h.Arrivals != nil {
-		h.Arrivals.Push(time.Now().UnixMilli(), int64(len(body)), int64(h.Router.Depth()))
+		h.Arrivals.Push(time.Now().UnixMilli(), int64(len(body)), int64(h.Router.Depth()),
+			arrivals.PreviewOf(body, arrivals.PreviewMax))
 	}
 
 	// 深拷贝一份给后台：r.Body 的缓冲会被复用，不能直接传引用。
