@@ -5,6 +5,7 @@
 //
 //	shuttle              启动服务
 //	shuttle healthcheck  探测自身 /health，容器健康检查用（distroless 里没有 curl）
+//	shuttle token        打印当前设置页写令牌（需要能读 data 目录，等价管理员权限）
 package main
 
 import (
@@ -32,8 +33,13 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
-		os.Exit(healthcheck())
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "healthcheck":
+			os.Exit(healthcheck())
+		case "token":
+			os.Exit(printToken())
+		}
 	}
 
 	if err := run(); err != nil {
@@ -64,6 +70,10 @@ func run() error {
 	}
 	if warn := store.PermWarn(); warn != "" {
 		log.Warn("配置文件权限过宽", "detail", warn)
+	}
+	if tok := store.NewlyIssued(); tok != "" {
+		// 明文只在这里出现一次：页面上「重置令牌」会再发一次新的。
+		log.Warn("首次生成设置页写令牌，只显示这一次，请自行保存", "write_token", tok)
 	}
 	snap := store.Snapshot()
 	log.Info("运行期配置已加载", "data_dir", cfg.DataDir,
@@ -122,6 +132,25 @@ func run() error {
 
 	log.Info("退出，退出码 0")
 	return nil
+}
+
+// printToken 打印当前写令牌。
+//
+// 这是找回令牌的唯一途径：令牌明文不落日志（只在首次生成 / 重置时出现一次），
+// 也不经任何 HTTP 接口返回。能执行这个命令，等价于已经能读容器里的密钥文件。
+func printToken() int {
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	store, err := settings.New(cfg, cfg.DataDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "读取配置失败:", err)
+		return 1
+	}
+	fmt.Println(store.WriteToken())
+	return 0
 }
 
 // healthcheck 供容器健康检查使用：GET /health，200 则退 0。

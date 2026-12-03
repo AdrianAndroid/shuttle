@@ -120,6 +120,9 @@ type Store struct {
 
 	auditMu sync.Mutex
 	audit   []AuditEntry
+
+	// issued 是本次启动新生成的写令牌明文，只用于启动日志打印一次。
+	issued string
 }
 
 // New 加载配置目录并构造 Store。目录不存在会创建；配置文件缺失视为全默认。
@@ -161,6 +164,7 @@ func (s *Store) load() error {
 			return err
 		}
 		m.WriteToken = tok
+		s.issued = tok
 		// 首次生成就落盘，避免重启后令牌变化导致页面上旧输入失效。
 		if err := s.persist(m); err != nil {
 			return err
@@ -236,6 +240,10 @@ func (s *Store) Snapshot() Snapshot {
 	return Snapshot{}
 }
 
+// NewlyIssued 返回本次启动新生成的令牌明文；没有新生成时为空。
+// 只该在启动日志里打印一次，之后不再提供任何读明文的接口。
+func (s *Store) NewlyIssued() string { return s.issued }
+
 // WriteToken 返回当前写令牌（仅用于内部比较与首次打印）。
 func (s *Store) WriteToken() string {
 	s.rawMu.RLock()
@@ -289,6 +297,9 @@ type OpenVikingPatch struct {
 	Exclude []string `json:"exclude"`
 	Actor   string   `json:"actor"`
 	Note    string   `json:"note"`
+	// Clear 为 true 时清空这一路的全部覆盖（恢复默认）。它比逐个传空串更准：
+	// 空串只表示「回落默认」，无法清掉 bool 字段的覆盖。
+	Clear bool `json:"clear"`
 }
 
 // LangfusePatch 同 OpenVikingPatch。
@@ -298,6 +309,7 @@ type LangfusePatch struct {
 	SecretKey *string `json:"secret_key"`
 	Actor     string  `json:"actor"`
 	Note      string  `json:"note"`
+	Clear     bool    `json:"clear"`
 }
 
 // SaveOpenViking 校验并持久化 OpenViking 一路，成功后立即热生效。
@@ -308,6 +320,9 @@ func (s *Store) SaveOpenViking(p OpenVikingPatch) error {
 	before := s.Snapshot()
 	s.rawMu.Lock()
 	m := s.raw
+	if p.Clear {
+		m.OpenViking = fileOpenViking{}
+	}
 	if p.URL != nil {
 		m.OpenViking.URL = p.URL
 	}
@@ -358,6 +373,9 @@ func (s *Store) SaveLangfuse(p LangfusePatch) error {
 	before := s.Snapshot()
 	s.rawMu.Lock()
 	m := s.raw
+	if p.Clear {
+		m.Langfuse = fileLangfuse{}
+	}
 	if p.URL != nil {
 		m.Langfuse.URL = p.URL
 	}
@@ -393,18 +411,12 @@ func (s *Store) SaveLangfuse(p LangfusePatch) error {
 
 // ResetOpenViking 清掉这一路的全部覆盖，回落环境变量。
 func (s *Store) ResetOpenViking(actorName string) error {
-	return s.SaveOpenViking(OpenVikingPatch{
-		URL: ptr(""), APIKey: ptr(""), Prefix: ptr(""), Mode: ptr(""),
-		Exclude: []string{}, Actor: actorName, Note: "恢复默认",
-	})
+	return s.SaveOpenViking(OpenVikingPatch{Clear: true, Actor: actorName, Note: "恢复默认"})
 }
 
 // ResetLangfuse 清掉这一路的全部覆盖。
 func (s *Store) ResetLangfuse(actorName string) error {
-	return s.SaveLangfuse(LangfusePatch{
-		URL: ptr(""), PublicKey: ptr(""), SecretKey: ptr(""),
-		Actor: actorName, Note: "恢复默认",
-	})
+	return s.SaveLangfuse(LangfusePatch{Clear: true, Actor: actorName, Note: "恢复默认"})
 }
 
 // 校验只看合并后的有效值：允许存空 URL（等于停用这一路），
@@ -532,10 +544,10 @@ func (s *Store) View() View {
 			Exclude:   snap.OpenViking.Appended,
 			Enabled:   snap.OpenViking.Enabled(),
 			Overridden: map[string]bool{
-				"url":     m.OpenViking.URL != nil,
-				"api_key": m.OpenViking.APIKey != nil,
-				"prefix":  m.OpenViking.Prefix != nil,
-				"mode":    m.OpenViking.Mode != nil,
+				"url":     overridden(m.OpenViking.URL),
+				"api_key": overridden(m.OpenViking.APIKey),
+				"prefix":  overridden(m.OpenViking.Prefix),
+				"mode":    overridden(m.OpenViking.Mode),
 				"wait":    m.OpenViking.Wait != nil,
 				"exclude": len(m.OpenViking.Exclude) > 0,
 			},
@@ -547,9 +559,9 @@ func (s *Store) View() View {
 			SecretKeySet: snap.Langfuse.SecretKey != "",
 			Enabled:      snap.Langfuse.Enabled(),
 			Overridden: map[string]bool{
-				"url":        m.Langfuse.URL != nil,
-				"public_key": m.Langfuse.PublicKey != nil,
-				"secret_key": m.Langfuse.SecretKey != nil,
+				"url":        overridden(m.Langfuse.URL),
+				"public_key": overridden(m.Langfuse.PublicKey),
+				"secret_key": overridden(m.Langfuse.SecretKey),
 			},
 			UpdatedAt: m.Langfuse.UpdateAt,
 		},
@@ -610,6 +622,7 @@ func ProbeLangfuse(ctx context.Context, rawURL string) ProbeResult {
 		return ProbeResult{URL: origin, Message: res.Message}
 	}
 	res.OK = res.Status >= 200 && res.Status < 400
+	res.URL = origin + "/api/public/health"
 	return res
 }
 
@@ -787,6 +800,9 @@ func normalizeRules(in []string) []string {
 	sort.Strings(out)
 	return out
 }
+
+// overridden 判断某个字段是否真的被页面覆盖过：空串等于回落默认。
+func overridden(v *string) bool { return v != nil && *v != "" }
 
 func pick(v *string, def string) string {
 	if v == nil || *v == "" {
