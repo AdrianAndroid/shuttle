@@ -59,6 +59,9 @@ cd compose && docker compose up -d --build
 | `LATTICE_WORKERS` | `2` | 并发导出数 |
 | `LATTICE_SHUTDOWN_GRACE` | `5s` | 退出时冲刷在途批次的上限 |
 | `LATTICE_MAX_BODY_BYTES` | `16777216` | 单请求体上限 |
+| `LATTICE_DATA_DIR` | `data` | 运行期策略目录（`settings.json` / `audit.jsonl`），容器里为 `/data` |
+
+> 上面这些是**部署事实**。下游地址、密钥、OpenViking 写入参数与排除规则可以在面板「⚙ 设置」里改，保存即生效、不用重启，见 **[docs/settings.md](docs/settings.md)**。设置页的写接口要求额外的 `X-Write-Token`。
 
 ## 契约测试
 
@@ -67,6 +70,10 @@ go test ./...
 ```
 
 覆盖：405/415/400/200 分支、队列满仍 200、入队不阻塞、关闭时排空不丢、Langfuse 三个头部与 body 逐字节一致、超时生效、健康状态防抖。
+
+## 设置页
+
+面板右上角「⚙ 设置」提供两个独立面板（OpenViking / Langfuse）：地址、密钥、写入模式、排除规则。配置存在 `data/settings.json`（0600，明文密钥，不入库），改完原子热生效。详见 **[docs/settings.md](docs/settings.md)**。
 
 ## 排障
 

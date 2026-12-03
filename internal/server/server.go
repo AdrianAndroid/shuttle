@@ -29,7 +29,7 @@ type Server struct {
 	cfg      config.Config
 	log      *slog.Logger
 	counters *metrics.Counters
-	tracker  *health.Tracker
+	router   *route.Router
 	dash     *dashboard.Server
 
 	ingestSrv *http.Server
@@ -45,7 +45,6 @@ func New(
 	cfg config.Config,
 	log *slog.Logger,
 	counters *metrics.Counters,
-	tracker *health.Tracker,
 	router *route.Router,
 	dash *dashboard.Server,
 ) *Server {
@@ -53,7 +52,7 @@ func New(
 		cfg:       cfg,
 		log:       log,
 		counters:  counters,
-		tracker:   tracker,
+		router:    router,
 		dash:      dash,
 		startedAt: time.Now(),
 		errCh:     make(chan error, 2),
@@ -174,9 +173,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Shutdown: s.shutting.Load(),
 		Version:  version.String(),
 		Uptime:   time.Since(s.startedAt).Truncate(time.Second).String(),
-		Downstream: map[string]health.Report{
-			"langfuse": s.tracker.Report(),
-		},
+		Downstream: s.router.Downstreams(),
 		Counters: s.counters.Snapshot(),
 	})
 }

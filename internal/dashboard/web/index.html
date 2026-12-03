@@ -44,7 +44,7 @@
   <span class="pill" id="ver">—</span>
   <span class="pill" id="up">—</span>
   <span class="pill"><span class="dot" id="healthDot"></span><span id="healthText">连接中…</span></span>
-  <span class="pill" style="margin-left:auto">只读面板 · 重启即清零</span>
+  <span class="pill" style="margin-left:auto"><a href="/settings.html" style="color:var(--accent);text-decoration:none">⚙ 设置</a></span>
 </header>
 
 <main>
@@ -61,7 +61,9 @@
   <div class="card wide half">
     <div class="row"><h2>下游</h2></div>
     <div class="ds">
-      <div><div class="k">Langfuse</div><div class="v" id="dsState">unknown</div><div class="k" id="dsTimes"></div></div>
+      <div><div class="k">Langfuse</div><div class="v" id="dsState">unknown</div></div>
+      <div><div class="k">OpenViking</div><div class="v" id="ovState">unknown</div></div>
+      <div><div class="k">导出明细</div><div class="k" id="dsTimes"></div></div>
       <div><div class="k">解码失败</div><div class="v" id="decodeFailed">0</div></div>
     </div>
   </div>
@@ -105,8 +107,15 @@ async function tick(){
   $('decodeFailed').textContent = fmt(c.decoded_failed||0);
   $('qdepth').textContent = fmt(c.queue_depth||0);
 
-  const ds = d.downstream || {};
+  const down = d.downstream || {};
+  const ds = down.langfuse || {state:'unknown'};
   $('dsState').textContent = ds.state || 'unknown';
+  const ovState = (down.openviking || {}).state || 'unknown';
+  const ovEl = document.getElementById('ovState');
+  if (ovEl) {
+    ovEl.textContent = ovState;
+    ovEl.style.color = ovState==='alive' ? 'var(--ok)' : ovState==='dead' ? 'var(--bad)' : 'var(--dim)';
+  }
   $('dsState').style.color = ds.state==='alive' ? 'var(--ok)' : ds.state==='dead' ? 'var(--bad)' : 'var(--dim)';
   const parts=[];
   if(ds.last_ok) parts.push('OK ' + ds.last_ok.slice(11,19));

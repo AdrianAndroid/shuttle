@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>shuttle · 设置</title>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#171a21; --line:#242a35; --fg:#e6e9ef; --dim:#8b93a7;
+    --ok:#3ddc97; --warn:#f5b83d; --bad:#ff5f56; --accent:#5b9dff;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);
+    font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB",sans-serif}
+  header{display:flex;align-items:center;gap:16px;padding:16px 20px;border-bottom:1px solid var(--line)}
+  header h1{font-size:16px;margin:0;font-weight:600;letter-spacing:.5px}
+  a{color:var(--accent);text-decoration:none}
+  .pill{font-size:12px;color:var(--dim);border:1px solid var(--line);border-radius:999px;padding:2px 10px}
+  main{padding:20px;display:grid;gap:16px;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px 18px}
+  .card h2{font-size:14px;margin:0 0 4px;font-weight:600}
+  .card .desc{color:var(--dim);font-size:12px;margin:0 0 14px}
+  .wide{grid-column:1/-1}
+  label{display:block;font-size:12px;color:var(--dim);margin:12px 0 4px}
+  input[type=text],input[type=password],select,textarea{
+    width:100%;background:#0b0d11;border:1px solid var(--line);border-radius:8px;
+    color:var(--fg);padding:8px 10px;font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;outline:none}
+  input:focus,select:focus,textarea:focus{border-color:var(--accent)}
+  textarea{min-height:70px;resize:vertical}
+  .hint{font-size:11px;color:var(--dim);margin-top:4px}
+  .hint.warn{color:var(--warn)}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .row.end{justify-content:flex-end}
+  button{background:#222834;color:var(--fg);border:1px solid var(--line);border-radius:8px;
+    padding:7px 14px;font-size:13px;cursor:pointer}
+  button:hover{border-color:#3a4352}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#08111f;font-weight:600}
+  button.danger{color:var(--bad)}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+  .chip{font:12px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-radius:999px;padding:2px 10px;color:var(--dim)}
+  .chip.locked{color:var(--ok);border-color:#2b4d3d;background:#12211a}
+  .chip button{background:none;border:0;color:var(--bad);padding:0 0 0 6px;font-size:12px;cursor:pointer}
+  .state{font-size:12px;margin-top:10px;min-height:18px}
+  .state.ok{color:var(--ok)} .state.err{color:var(--bad)} .state.warn{color:var(--warn)}
+  .stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:14px;
+    border-top:1px solid var(--line);padding-top:12px}
+  .stats .k{font-size:11px;color:var(--dim)}
+  .stats .v{font-size:18px;font-variant-numeric:tabular-nums}
+  table{width:100%;border-collapse:collapse;font-size:12px}
+  th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);color:var(--dim)}
+  td.mono{font-family:ui-monospace,Menlo,monospace;color:var(--fg)}
+  .badge{font-size:11px;border-radius:6px;padding:1px 7px;border:1px solid var(--line);color:var(--dim)}
+  .banner{border-radius:8px;padding:10px 14px;font-size:13px;margin-bottom:0}
+  .banner.warn{background:#241d0e;border:1px solid #4d3a12;color:var(--warn)}
+  .banner.bad{background:#25100f;border:1px solid #55201d;color:var(--bad)}
+  .banner.hide{display:none}
+  @media(max-width:900px){main{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header>
+  <h1>shuttle · 设置</h1>
+  <span class="pill"><a href="/">← 返回面板</a></span>
+  <span class="pill" style="margin-left:auto">运行期策略 · 保存即生效</span>
+</header>
+
+<main>
+  <div class="banner warn hide" id="globalWarn"></div>
+  <div class="banner bad hide" id="globalErr"></div>
+
+  <div class="card wide">
+    <div class="row">
+      <div style="flex:1">
+        <h2>写令牌</h2>
+        <p class="desc">查看口令只能看，改配置必须带写令牌。令牌明文只在首次启动日志和重置时出现一次。</p>
+      </div>
+      <div style="min-width:280px">
+        <input type="password" id="token" placeholder="X-Write-Token" autocomplete="off">
+        <div class="row end" style="margin-top:6px">
+          <button id="saveToken">记住本机</button>
+          <button id="rotateToken" class="danger">重置令牌</button>
+        </div>
+        <div class="hint" id="tokenState">未填写：仅可查看</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- OpenViking -->
+  <div class="card">
+    <h2>OpenViking</h2>
+    <p class="desc">把每条 span 写成一份可检索资源。embedding 调用永远不写，否则会自激回路。</p>
+
+    <label>服务地址</label>
+    <input type="text" id="ovUrl" placeholder="http://192.168.2.2:1933">
+    <div class="hint" id="ovUrlHint"></div>
+
+    <label>API Key</label>
+    <input type="password" id="ovKey" placeholder="留空 = 保持不变" autocomplete="off">
+    <div class="hint" id="ovKeyHint"></div>
+
+    <label>资源前缀</label>
+    <input type="text" id="ovPrefix" placeholder="viking://resources/lattice/traces">
+    <div class="hint warn">改前缀不会迁移旧资源，旧路径下的内容会留在原处。</div>
+
+    <div class="row" style="margin-top:14px;gap:18px">
+      <div style="flex:1">
+        <label style="margin-top:0">写入模式</label>
+        <select id="ovMode">
+          <option value="vectors_only">vectors_only（只建向量，推荐）</option>
+          <option value="semantic_and_vectors">semantic_and_vectors（额外做语义索引）</option>
+        </select>
+      </div>
+      <div>
+        <label style="margin-top:0">同步等待</label>
+        <label style="display:flex;gap:6px;align-items:center;color:var(--fg);font-size:13px;margin:6px 0 0">
+          <input type="checkbox" id="ovWait"> 等待处理完成
+        </label>
+      </div>
+    </div>
+    <div class="hint">同步等待会拖住 worker，只在排查问题时打开。</div>
+
+    <label>排除规则</label>
+    <div class="chips" id="lockedRules"></div>
+    <div class="hint">上面两条是锁定基线，不可删除；下面是你可以追加的关键字。</div>
+    <div class="chips" id="customRules"></div>
+    <textarea id="ovRules" placeholder="每行一个关键字，例如：&#10;bge-m3&#10;text2vec"></textarea>
+    <div class="hint">匹配的是 gen_ai.request.model 的子串，不区分大小写。名字里没有 embed 的向量模型靠这里挡。</div>
+
+    <label>试算</label>
+    <div class="row">
+      <input type="text" id="previewModel" placeholder="填一个模型名，看会不会被排除" style="flex:1">
+      <button id="previewBtn">试算</button>
+    </div>
+    <div class="state" id="previewState"></div>
+
+    <div class="stats">
+      <div><div class="k">已排除</div><div class="v" id="ovExcluded">0</div></div>
+      <div><div class="k">已写入</div><div class="v" id="ovWrites">0</div></div>
+      <div><div class="k">近 1 分钟写入</div><div class="v" id="ovRate">0</div></div>
+    </div>
+    <div class="hint" id="ovStatNote"></div>
+
+    <div class="row end" style="margin-top:16px">
+      <button id="ovTest">测试连接</button>
+      <button id="ovReset" class="danger">恢复默认</button>
+      <button id="ovSave" class="primary">保存</button>
+    </div>
+    <div class="state" id="ovState"></div>
+  </div>
+
+  <!-- Langfuse -->
+  <div class="card">
+    <h2>Langfuse</h2>
+    <p class="desc">原始 OTLP 字节原样转发。密钥以 Basic 方式进请求头。</p>
+
+    <label>服务地址</label>
+    <input type="text" id="lfUrl" placeholder="https://langfuse.zhaojian.xin">
+    <div class="hint" id="lfUrlHint">只填到域名即可，保存时会补 /api/public/otel/v1/traces。</div>
+
+    <label>Public Key</label>
+    <input type="password" id="lfPk" placeholder="留空 = 保持不变" autocomplete="off">
+    <div class="hint" id="lfPkHint"></div>
+
+    <label>Secret Key</label>
+    <input type="password" id="lfSk" placeholder="留空 = 保持不变" autocomplete="off">
+    <div class="hint" id="lfSkHint"></div>
+
+    <div class="stats">
+      <div><div class="k">状态</div><div class="v" id="lfEnabled">—</div></div>
+      <div><div class="k">解析后的端点</div><div class="v" style="font-size:12px;word-break:break-all" id="lfEndpoint">—</div></div>
+    </div>
+
+    <div class="row end" style="margin-top:16px">
+      <button id="lfTest">测试连接</button>
+      <button id="lfReset" class="danger">恢复默认</button>
+      <button id="lfSave" class="primary">保存</button>
+    </div>
+    <div class="state" id="lfState"></div>
+  </div>
+
+  <div class="card wide">
+    <h2>可疑模型</h2>
+    <p class="desc">这些模型没被规则挡住，但用量特征像向量调用（只有 prompt token、没有 completion token）。点一下加进排除。</p>
+    <table>
+      <thead><tr><th>模型</th><th>出现次数</th><th></th></tr></thead>
+      <tbody id="suspectBody"><tr><td colspan="3">暂无数据</td></tr></tbody>
+    </table>
+    <div class="hint" id="suspectNote"></div>
+  </div>
+
+  <div class="card wide">
+    <h2>变更记录</h2>
+    <p class="desc">最近 20 条，新的在前。密钥只记字段名，不记值。</p>
+    <table>
+      <thead><tr><th>时间</th><th>对象</th><th>动作</th><th>字段</th><th>备注</th></tr></thead>
+      <tbody id="auditBody"><tr><td colspan="5">暂无记录</td></tr></tbody>
+    </table>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let view = null;
+let ovDetail = null;
+
+function token(){ return sessionStorage.getItem('shuttle_write_token') || ''; }
+
+function headers(write){
+  const h = {'Content-Type':'application/json'};
+  if(write) h['X-Write-Token'] = token();
+  return h;
+}
+
+async function api(path, opts){
+  const r = await fetch(path, Object.assign({cache:'no-store'}, opts||{}));
+  let d = {};
+  try{ d = await r.json(); }catch(e){}
+  if(!r.ok){
+    const err = new Error(d.error || ('HTTP ' + r.status));
+    err.status = r.status;
+    throw err;
+  }
+  return d;
+}
+
+function say(id, msg, cls){
+  const el = $(id);
+  el.textContent = msg || '';
+  el.className = 'state' + (cls ? ' ' + cls : '');
+}
+
+function setBanner(id, msg){
+  const el = $(id);
+  if(!msg){ el.classList.add('hide'); el.textContent=''; return; }
+  el.textContent = msg;
+  el.classList.remove('hide');
+}
+
+function needToken(){
+  setBanner('globalErr', '写令牌无效或未填写：先在顶部填令牌并点「记住本机」。');
+  say('ovState', '', '');
+}
+
+function src(overridden, key){
+  return overridden && overridden[key] ? '已覆盖' : '默认';
+}
+
+function render(){
+  if(!view) return;
+  const ov = view.openviking, lf = view.langfuse;
+
+  $('ovUrl').value = ov.url || '';
+  $('ovPrefix').value = ov.prefix || '';
+  $('ovMode').value = ov.mode || 'vectors_only';
+  $('ovWait').checked = !!ov.wait;
+  $('ovUrlHint').textContent = '来源：' + src(ov.overridden,'url');
+  $('ovKeyHint').textContent = ov.api_key_set
+    ? '已设置（来源：' + src(ov.overridden,'api_key') + '）；填写会覆盖，留空保持不变'
+    : '未设置';
+
+  $('lockedRules').innerHTML = (ov.locked||[]).map(r =>
+    `<span class="chip locked">🔒 ${r}</span>`).join('');
+  const custom = ov.exclude || [];
+  $('customRules').innerHTML = custom.length
+    ? custom.map(r => `<span class="chip">${r}<button data-rule="${r}" title="删除">×</button></span>`).join('')
+    : '<span class="chip" style="border-style:dashed">暂无追加规则</span>';
+  $('customRules').querySelectorAll('button').forEach(b=>{
+    b.onclick = ()=>{ $('ovRules').value = custom.filter(x=>x!==b.dataset.rule).join('\n'); say('ovState','已从输入框移除，点保存生效','warn'); };
+  });
+
+  $('lfUrl').value = lf.url || '';
+  $('lfPkHint').textContent = lf.public_key_set ? '已设置' : '未设置';
+  $('lfSkHint').textContent = lf.secret_key_set ? '已设置' : '未设置';
+  $('lfUrlHint').textContent = '来源：' + src(lf.overridden,'url');
+  $('lfEnabled').textContent = lf.enabled ? '已启用' : '未启用';
+  $('lfEnabled').style.color = lf.enabled ? 'var(--ok)' : 'var(--dim)';
+  $('lfEndpoint').textContent = lf.url || '—';
+
+  renderAudit(view.audit || []);
+}
+
+function renderAudit(list){
+  const body = $('auditBody');
+  if(!list.length){ body.innerHTML = '<tr><td colspan="5">暂无记录</td></tr>'; return; }
+  body.innerHTML = list.map(e=>`<tr>
+    <td class="mono">${(e.time||'').replace('T',' ').replace(/\+.*/,'')}</td>
+    <td>${e.target||''}</td><td>${e.action||''}</td>
+    <td class="mono">${(e.fields||[]).join(', ')}</td>
+    <td>${e.note||''}</td></tr>`).join('');
+}
+
+async function load(){
+  try{
+    const d = await api('/api/settings');
+    view = d.settings;
+    render();
+    await loadSnapshot();
+  }catch(e){
+    setBanner('globalErr', '读取设置失败：' + e.message);
+  }
+}
+
+async function loadSnapshot(){
+  try{
+    const d = await api('/api/snapshot');
+    const ov = (d.exporters||[]).find(e=>e.name==='openviking');
+    const det = (ov && ov.detail) || {};
+    ovDetail = det;
+    $('ovExcluded').textContent = det.excluded_total || 0;
+    $('ovWrites').textContent = det.writes_total || 0;
+    $('ovRate').textContent = det.writes_last_60s || 0;
+
+    const note = [];
+    if(det.excluded_models && det.excluded_models.length){
+      note.push('主要命中：' + det.excluded_models.map(m=>`${m.model} × ${m.count}`).join('、'));
+    }
+    note.push('计数自进程启动起算，重启清零');
+    $('ovStatNote').textContent = note.join(' · ');
+
+    // 回路自检：写入速率远高于到达量时提示。
+    const w = det.writes_last_60s || 0;
+    if(w > 0){
+      const samples = d.samples || [];
+      let delta = 0;
+      if(samples.length > 1){
+        const first = samples[Math.max(0, samples.length-60)];
+        delta = (samples[samples.length-1].received||0) - (first.received||0);
+      }
+      if(delta > 0 && w > Math.max(100, delta * 20)){
+        setBanner('globalWarn', `写入速率异常：近 1 分钟写入 ${w} 条，而到达请求只有 ${delta} 条。检查是否又有 embedding 请求漏网。`);
+      }else{
+        setBanner('globalWarn', '');
+      }
+    }
+
+    renderSuspects(det.suspect_models || []);
+  }catch(e){ /* 面板偶发不可用不必打扰 */ }
+}
+
+function renderSuspects(list){
+  const body = $('suspectBody');
+  if(!list.length){ body.innerHTML = '<tr><td colspan="3">暂无数据（需要先有流量）</td></tr>'; $('suspectNote').textContent=''; return; }
+  body.innerHTML = list.map(m=>`<tr><td class="mono">${m.model}</td><td>${m.count}</td>
+    <td><button data-model="${m.model}">加入排除</button></td></tr>`).join('');
+  body.querySelectorAll('button').forEach(b=>{
+    b.onclick = ()=>{
+      const cur = $('ovRules').value.trim();
+      if(cur.split('\n').map(x=>x.trim().toLowerCase()).includes(b.dataset.model.toLowerCase())) return;
+      $('ovRules').value = (cur ? cur + '\n' : '') + b.dataset.model;
+      say('ovState', '已加入输入框，点保存生效', 'warn');
+    };
+  });
+  $('suspectNote').textContent = '判据是启发式：有 prompt token、没有 completion token。确认后请点 OpenViking 卡片里的保存。';
+}
+
+// 命中率防呆：排除数占已处理 span 的比例过高时要求二次确认。
+function confirmIfTooAggressive(){
+  if(!ovDetail) return true;
+  const ex = ovDetail.excluded_total || 0, wr = ovDetail.writes_total || 0;
+  const total = ex + wr;
+  if(total < 20) return true;
+  const ratio = ex / total;
+  if(ratio <= 0.8) return true;
+  return confirm(`新规则的排除比例约 ${(ratio*100).toFixed(0)}%（${ex}/${total}），会把大部分 span 挡在 OpenViking 之外。确定保存？`);
+}
+
+function collectRules(){
+  const lines = $('ovRules').value.split('\n').map(s=>s.trim()).filter(Boolean);
+  const seen = new Set(['embed','embedding']);
+  const out = [];
+  for(const l of lines){
+    const t = l.toLowerCase();
+    if(seen.has(t)) continue;
+    seen.add(t); out.push(t);
+  }
+  return out;
+}
+
+async function saveOV(){
+  if(!confirmIfTooAggressive()) return;
+  const body = {
+    url: $('ovUrl').value.trim(),
+    prefix: $('ovPrefix').value.trim(),
+    mode: $('ovMode').value,
+    wait: $('ovWait').checked,
+    exclude: collectRules(),
+    actor: 'panel'
+  };
+  const key = $('ovKey').value.trim();
+  if(key) body.api_key = key;
+
+  try{
+    const d = await api('/api/settings/openviking', {method:'PUT', headers:headers(true), body:JSON.stringify(body)});
+    view = d.settings; $('ovKey').value=''; render();
+    say('ovState', '已保存并生效（在途批次可能仍用旧地址）', 'ok');
+    setBanner('globalErr','');
+    await load();
+  }catch(e){
+    if(e.status===401) return needToken();
+    say('ovState', '保存失败：' + e.message, 'err');
+  }
+}
+
+async function saveLF(){
+  const body = {
+    url: $('lfUrl').value.trim(),
+    actor: 'panel'
+  };
+  const pk = $('lfPk').value.trim(), sk = $('lfSk').value.trim();
+  if(pk) body.public_key = pk;
+  if(sk) body.secret_key = sk;
+
+  try{
+    const d = await api('/api/settings/langfuse', {method:'PUT', headers:headers(true), body:JSON.stringify(body)});
+    view = d.settings; $('lfPk').value=''; $('lfSk').value=''; render();
+    say('lfState', '已保存并生效', 'ok');
+    await load();
+  }catch(e){
+    if(e.status===401) return needToken();
+    say('lfState', '保存失败：' + e.message, 'err');
+  }
+}
+
+async function reset(target){
+  if(!confirm('恢复默认会用环境变量的值覆盖当前配置，确定？')) return;
+  try{
+    const d = await api(`/api/settings/${target}/reset`, {method:'POST', headers:headers(true), body:'{}'});
+    view = d.settings; render();
+    say(target==='openviking'?'ovState':'lfState', '已恢复默认', 'ok');
+    await load();
+  }catch(e){
+    if(e.status===401) return needToken();
+    say(target==='openviking'?'ovState':'lfState', '恢复失败：' + e.message, 'err');
+  }
+}
+
+async function probe(target){
+  const box = target==='openviking'?'ovState':'lfState';
+  say(box, '探测中…');
+  try{
+    const d = await api('/api/settings/probe', {method:'POST', headers:headers(false), body:JSON.stringify({target})});
+    say(box, `${d.ok?'可达':'不可达'} · ${d.url} · ${d.message}`, d.ok?'ok':'err');
+  }catch(e){ say(box, '探测失败：' + e.message, 'err'); }
+}
+
+$('saveToken').onclick = ()=>{
+  const t = $('token').value.trim();
+  if(!t){ sessionStorage.removeItem('shuttle_write_token'); $('tokenState').textContent='未填写：仅可查看'; return; }
+  sessionStorage.setItem('shuttle_write_token', t);
+  $('tokenState').textContent = '已记住（仅本标签页有效）';
+  $('tokenState').style.color = 'var(--ok)';
+};
+
+$('rotateToken').onclick = async ()=>{
+  if(!confirm('重置后旧令牌立即失效，页面要重新填。继续？')) return;
+  try{
+    const d = await api('/api/settings/write-token', {method:'POST', headers:headers(true), body:'{}'});
+    sessionStorage.setItem('shuttle_write_token', d.write_token);
+    $('token').value = d.write_token;
+    $('tokenState').textContent = '已重置：新令牌只显示这一次';
+    $('tokenState').style.color = 'var(--warn)';
+  }catch(e){
+    if(e.status===401) return needToken();
+    alert('重置失败：' + e.message);
+  }
+};
+
+$('previewBtn').onclick = async ()=>{
+  const model = $('previewModel').value.trim();
+  if(!model) return;
+  try{
+    const d = await api('/api/settings/preview', {method:'POST', headers:headers(false), body:JSON.stringify({model})});
+    say('previewState', d.excluded ? `会被排除（命中规则「${d.rule}」）` : '不会被排除，会写入 OpenViking', d.excluded?'ok':'warn');
+  }catch(e){ say('previewState', '试算失败：' + e.message, 'err'); }
+};
+
+$('ovSave').onclick = saveOV;
+$('lfSave').onclick = saveLF;
+$('ovTest').onclick = ()=>probe('openviking');
+$('lfTest').onclick = ()=>probe('langfuse');
+$('ovReset').onclick = ()=>reset('openviking');
+$('lfReset').onclick = ()=>reset('langfuse');
+
+if(token()){ $('token').value = token(); $('tokenState').textContent='已记住（仅本标签页有效）'; }
+load();
+setInterval(loadSnapshot, 5000);
+</script>
+</body>
+</html>

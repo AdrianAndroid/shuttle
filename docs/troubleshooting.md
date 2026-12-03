@@ -41,7 +41,7 @@ curl -s -H "Authorization: Bearer $OV_USER_KEY" \
 | 症状 | 大概率原因 | 具体排查 |
 |---|---|---|
 | OpenViking 资源数**指数增长**（分钟级翻倍） | **自激回路**，见第 3 节 | 看资源文件名里的模型名 |
-| 资源数正常但搜不到内容 | `processing_mode` / `wait` 配置 | 看 `deploy/shuttle.env` 的 `OPENVIKING_*` |
+| 资源数正常但搜不到内容 | `processing_mode` / `wait` 配置 | 先看面板「⚙ 设置」的 OpenViking 卡片（面板值覆盖 env），再对 `deploy/shuttle.env` |
 | Langfuse 有、OpenViking 没有 | OpenViking 报错被吞 | `exporters.openviking.failed` 与容器日志 |
 | 两边都没有 | 上游没打过来 | new-api 容器 env `LATTICE_TRACE_ENDPOINT` |
 | 请求变慢 | 一般不是 shuttle（发送在独立 goroutine、3s 超时） | 先对比 `use_time_seconds` 与 `elapsed_ms` |
@@ -152,7 +152,7 @@ func isEmbedding(sp spanInfo) bool {
 
 如果回路又发生了（比如新接了 bge 类模型）：
 
-1. **先止血**：在 shuttle 侧临时把 OpenViking 路关掉（`deploy/shuttle.env` 去掉 `OPENVIKING_URL` 或停 `lattice-shuttle` 的 openviking 下游），重跑 `docker compose up -d`。
+1. **先止血**：优先在面板「⚙ 设置」→ OpenViking 卡片把地址清空并保存（立即生效，无需重启）；无效再退回环境变量：`deploy/shuttle.env` 去掉 `OPENVIKING_URL` 后 `docker compose up -d`。
 2. **确认止血**：资源数在 30 秒内不再增长。
 3. **定位**：按 3.2 找出模型名，补进过滤规则（或按 3.6 加 route 级判据）。
 4. **清理噪声**：按资源前缀批量 `DELETE /api/v1/resources?uri=`，删除前先 `fs/ls` 统计条数并抽样确认都是 embedding 噪声。
@@ -201,4 +201,6 @@ curl -s -H "Authorization: Bearer $OV_USER_KEY" \
 # 注意：OpenViking 的 root key 不能访问数据接口，必须用 account/user 级 key
 ```
 
-> 环境变量里需要的凭据（shuttle 面板 Basic、OpenViking user key、Langfuse keys）不在仓库里，见各自凭据归档。
+> 凭据不在仓库里：OpenViking user key / Langfuse keys 优先从 `data/settings.json`（容器 `/data`，0600）读，未覆盖时回落环境变量；shuttle 面板口令见各自凭据归档。
+>
+> 判定当前生效值：`curl -s localhost:8098/api/settings`（密钥只返回「设没设」），或直接看 `docker exec lattice-shuttle cat /data/settings.json`。

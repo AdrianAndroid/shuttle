@@ -45,7 +45,7 @@ func TestEnqueueNeverBlocks(t *testing.T) {
 	c := &metrics.Counters{}
 	release := make(chan struct{})
 	exp := &slowExporter{release: release}
-	r := New(1, 1, []Exporter{exp}, health.New(2), c, time.Second, 50*time.Millisecond, quietLogger())
+	r := New(1, 1, []Exporter{exp}, c, time.Second, 50*time.Millisecond, quietLogger())
 
 	// 第一条被 worker 取走后卡在导出里，第二条占满队列，第三条必须立刻被丢。
 	if !r.Enqueue(Job{Body: []byte{1}}) {
@@ -71,7 +71,7 @@ func TestEnqueueNeverBlocks(t *testing.T) {
 func TestShutdownDrainsQueue(t *testing.T) {
 	c := &metrics.Counters{}
 	exp := &slowExporter{}
-	r := New(16, 2, []Exporter{exp}, health.New(2), c, time.Second, 2*time.Second, quietLogger())
+	r := New(16, 2, []Exporter{exp}, c, time.Second, 2*time.Second, quietLogger())
 
 	for i := 0; i < 10; i++ {
 		r.Enqueue(Job{Body: []byte{1}})
@@ -89,9 +89,9 @@ func TestShutdownDrainsQueue(t *testing.T) {
 // 下游失败要计入 failed 并把健康状态拉向 dead。
 func TestFailureUpdatesTracker(t *testing.T) {
 	c := &metrics.Counters{}
-	tr := health.New(2)
 	exp := &slowExporter{fail: true}
-	r := New(8, 1, []Exporter{exp}, tr, c, time.Second, time.Second, quietLogger())
+	r := New(8, 1, []Exporter{exp}, c, time.Second, time.Second, quietLogger())
+	tr := r.Tracker(exp.Name())
 
 	r.Enqueue(Job{Body: []byte{1}})
 	r.Enqueue(Job{Body: []byte{1}})
@@ -107,7 +107,7 @@ func TestFailureUpdatesTracker(t *testing.T) {
 
 func TestEnqueueAfterShutdownDrops(t *testing.T) {
 	c := &metrics.Counters{}
-	r := New(4, 1, nil, health.New(2), c, time.Second, time.Second, quietLogger())
+	r := New(4, 1, nil, c, time.Second, time.Second, quietLogger())
 	r.Shutdown()
 	if r.Enqueue(Job{Body: []byte{1}}) {
 		t.Fatal("关闭后不应入队成功")

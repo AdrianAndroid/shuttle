@@ -13,7 +13,6 @@ import (
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/adrianandroid/lattice/shuttle/internal/health"
 	"github.com/adrianandroid/lattice/shuttle/internal/metrics"
 	"github.com/adrianandroid/lattice/shuttle/internal/route"
 )
@@ -22,7 +21,7 @@ func newHandler(t *testing.T, queueSize, workers int) (*Handler, *metrics.Counte
 	t.Helper()
 	c := &metrics.Counters{}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	r := route.New(queueSize, workers, nil, health.New(2), c, time.Second, time.Second, log)
+	r := route.New(queueSize, workers, nil, c, time.Second, time.Second, log)
 	return &Handler{Router: r, Counters: c, MaxBody: 1 << 20, Log: log}, c
 }
 

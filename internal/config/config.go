@@ -38,6 +38,10 @@ type Config struct {
 
 	// MaxBodyBytes 限制单个 OTLP 请求体，防止一个超大 body 吃满内存。
 	MaxBodyBytes int64
+
+	// DataDir 是运行期策略（settings.json / audit.jsonl）的落盘目录。
+	// 容器里必须挂可写卷：compose 是 read_only 的。
+	DataDir string
 }
 
 // Load 读取环境变量并校验。
@@ -53,6 +57,7 @@ func Load() (Config, error) {
 		OpenVikingKey:     os.Getenv("OPENVIKING_API_KEY"),
 		OpenVikingPrefix:  getenv("OPENVIKING_URI_PREFIX", "viking://resources/lattice/traces"),
 		OpenVikingMode:    getenv("OPENVIKING_PROCESSING_MODE", "vectors_only"),
+		DataDir:           getenv("LATTICE_DATA_DIR", "data"),
 	}
 
 	var err error

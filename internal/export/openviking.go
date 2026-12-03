@@ -21,15 +21,21 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	collectortrace "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/adrianandroid/lattice/shuttle/internal/route"
+	"github.com/adrianandroid/lattice/shuttle/internal/settings"
 )
 
 // OpenViking 把 OTLP 里的每条 span 写成 OpenViking 的一份资源。
+//
+// 配置来源有两种：Store 非空时每次导出读一次原子快照（面板改完立即生效）；
+// Store 为空时用结构体字段（测试与一次性工具用）。
 type OpenViking struct {
 	// BaseURL 形如 http://192.168.2.2:1933，不带路径。
 	BaseURL string
@@ -42,6 +48,15 @@ type OpenViking struct {
 	// Wait 为 true 时同步等 OpenViking 处理完（不建议，会拖住 worker）。
 	Wait   bool
 	Client *http.Client
+	// Store 非空时优先于上面的静态字段。
+	Store *settings.Store
+
+	excluded       atomic.Int64
+	writes         atomic.Int64
+	statMu         sync.Mutex
+	excludedModels map[string]int64
+	suspectModels  map[string]int64
+	writeTimes     []int64 // 最近 2 分钟的写入秒级时间戳，用于回路自检
 }
 
 // NewOpenViking 构造导出器。timeout 作用于单条 span 的写入。
@@ -63,6 +78,29 @@ func NewOpenViking(baseURL, apiKey, prefix, mode string, wait bool, timeout time
 				IdleConnTimeout:     90 * time.Second,
 			},
 		},
+		excludedModels: map[string]int64{},
+		suspectModels:  map[string]int64{},
+	}
+}
+
+// ovConfig 是一次导出的有效配置。
+type ovConfig struct {
+	url, key, prefix, mode string
+	wait                   bool
+	rules                  []string
+}
+
+func (o *OpenViking) current() ovConfig {
+	if o.Store != nil {
+		s := o.Store.Snapshot().OpenViking
+		return ovConfig{
+			url: s.URL, key: s.APIKey, prefix: s.Prefix, mode: s.Mode,
+			wait: s.Wait, rules: s.Exclude,
+		}
+	}
+	return ovConfig{
+		url: o.BaseURL, key: o.APIKey, prefix: o.Prefix, mode: o.Mode,
+		wait: o.Wait, rules: settings.LockedExclude,
 	}
 }
 
@@ -84,6 +122,11 @@ type spanInfo struct {
 
 // Export 解码一批 OTLP，逐条 span 写入。
 func (o *OpenViking) Export(ctx context.Context, j route.Job) error {
+	cfg := o.current()
+	if cfg.url == "" || cfg.key == "" {
+		return route.ErrSkip
+	}
+
 	spans, err := decodeSpans(j)
 	if err != nil {
 		return fmt.Errorf("解码 OTLP 失败: %w", err)
@@ -94,34 +137,136 @@ func (o *OpenViking) Export(ctx context.Context, j route.Job) error {
 	for _, sp := range spans {
 		// 去掉自激回路：OpenViking 自己的文本嵌入也走 new-api，
 		// 若把 embedding 调用也写成资源，就会「写一条 → 嵌一次 → 又一条」无限放大。
-		if isEmbedding(sp) {
+		//
+		// 规则来自配置：embed / embedding 是锁定基线，可追加（bge-m3 这类
+		// 名字里没有 embed 的向量模型只能靠追加挡住）。匹配只看模型名子串。
+		model := sp.Attrs["gen_ai.request.model"]
+		if rule, hit := settings.MatchExclude(model, cfg.rules); hit {
+			o.noteExcluded(model)
+			_ = rule
 			continue
 		}
+		o.noteSuspect(sp, model, cfg.rules)
 		written++
-		if err := o.write(ctx, sp); err != nil && firstErr == nil {
+		if err := o.write(ctx, cfg, sp); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	if written == 0 {
+		if len(spans) == 0 {
+			return nil
+		}
 		return route.ErrSkip
 	}
 	return firstErr
 }
 
-// isEmbedding 判断这条 span 是不是向量化调用。
-// 只看模型名后缀，避免为它额外维护一张表。
-func isEmbedding(sp spanInfo) bool {
-	m := strings.ToLower(sp.Attrs["gen_ai.request.model"])
-	return strings.Contains(m, "embedding") || strings.Contains(m, "embed")
+func (o *OpenViking) noteExcluded(model string) {
+	o.excluded.Add(1)
+	m := strings.TrimSpace(model)
+	if m == "" {
+		m = "(无模型名)"
+	}
+	o.statMu.Lock()
+	o.excludedModels[m]++
+	o.statMu.Unlock()
 }
 
-func (o *OpenViking) write(ctx context.Context, sp spanInfo) error {
+// noteSuspect 记录「名字不像向量模型、但用量特征像」的模型，
+// 给面板一个「要不要把它加进排除」的线索。
+// 判据保守：有 prompt token、没有 completion token，且没被规则挡住。
+func (o *OpenViking) noteSuspect(sp spanInfo, model string, rules []string) {
+	if model == "" {
+		return
+	}
+	if sp.Attrs["gen_ai.usage.completion_tokens"] != "" {
+		return
+	}
+	if sp.Attrs["gen_ai.usage.prompt_tokens"] == "" {
+		return
+	}
+	if _, hit := settings.MatchExclude(model, rules); hit {
+		return
+	}
+	o.statMu.Lock()
+	o.suspectModels[model]++
+	o.statMu.Unlock()
+}
+
+func (o *OpenViking) noteWrite() {
+	o.writes.Add(1)
+	now := time.Now().Unix()
+	o.statMu.Lock()
+	o.writeTimes = append(o.writeTimes, now)
+	cut := now - 120
+	i := 0
+	for ; i < len(o.writeTimes) && o.writeTimes[i] < cut; i++ {
+	}
+	o.writeTimes = o.writeTimes[i:]
+	o.statMu.Unlock()
+}
+
+// Detail 返回面板需要的本路统计。
+func (o *OpenViking) Detail() map[string]any {
+	o.statMu.Lock()
+	ex := topModels(o.excludedModels, 5)
+	sus := topModels(o.suspectModels, 5)
+	cut := time.Now().Unix() - 60
+	recent := 0
+	for i := len(o.writeTimes) - 1; i >= 0; i-- {
+		if o.writeTimes[i] < cut {
+			break
+		}
+		recent++
+	}
+	o.statMu.Unlock()
+
+	cfg := o.current()
+	return map[string]any{
+		"enabled":           cfg.url != "" && cfg.key != "",
+		"url":               cfg.url,
+		"prefix":            cfg.prefix,
+		"mode":              cfg.mode,
+		"excluded_total":    o.excluded.Load(),
+		"writes_total":      o.writes.Load(),
+		"writes_last_60s":   recent,
+		"excluded_models":   ex,
+		"suspect_models":    sus,
+	}
+}
+
+func topModels(m map[string]int64, n int) []map[string]any {
+	type kv struct {
+		k string
+		v int64
+	}
+	list := make([]kv, 0, len(m))
+	for k, v := range m {
+		list = append(list, kv{k, v})
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].v != list[j].v {
+			return list[i].v > list[j].v
+		}
+		return list[i].k < list[j].k
+	})
+	if len(list) > n {
+		list = list[:n]
+	}
+	out := make([]map[string]any, 0, len(list))
+	for _, e := range list {
+		out = append(out, map[string]any{"model": e.k, "count": e.v})
+	}
+	return out
+}
+
+func (o *OpenViking) write(ctx context.Context, cfg ovConfig, sp spanInfo) error {
 	body, err := json.Marshal(map[string]any{
-		"uri":             o.Prefix + "/" + resourcePath(sp),
+		"uri":             cfg.prefix + "/" + resourcePath(sp),
 		"content":         renderMarkdown(sp),
 		"mode":            "replace",
-		"processing_mode": o.Mode,
-		"wait":            o.Wait,
+		"processing_mode": cfg.mode,
+		"wait":            cfg.wait,
 		"tags":            []string{"lattice", "trace", sp.Service},
 		"tag_mode":        "replace",
 	})
@@ -130,12 +275,12 @@ func (o *OpenViking) write(ctx context.Context, sp spanInfo) error {
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		o.BaseURL+"/api/v1/content/write", bytes.NewReader(body))
+		cfg.url+"/api/v1/content/write", bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("构造请求失败: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+o.APIKey)
+	httpReq.Header.Set("Authorization", "Bearer "+cfg.key)
 
 	resp, err := o.Client.Do(httpReq)
 	if err != nil {
@@ -147,6 +292,7 @@ func (o *OpenViking) write(ctx context.Context, sp spanInfo) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("OpenViking 返回 %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
+	o.noteWrite()
 	// 业务错误也是 200 包一层 status=error。
 	var ack struct {
 		Status string `json:"status"`

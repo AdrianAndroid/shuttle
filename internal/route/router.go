@@ -41,7 +41,7 @@ type Router struct {
 	queue     chan Job
 	stop      chan struct{}
 	exporters []Exporter
-	tracker   *health.Tracker
+	trackers  map[string]*health.Tracker
 	counters  *metrics.Counters
 	timeout   time.Duration
 	grace     time.Duration
@@ -60,16 +60,19 @@ type Router struct {
 
 // ExporterStat 是单路下游的累计结果，面板按名字展示。
 type ExporterStat struct {
-	Name   string `json:"name"`
-	OK     int64  `json:"ok"`
-	Failed int64  `json:"failed"`
+	Name   string         `json:"name"`
+	OK     int64          `json:"ok"`
+	Failed int64          `json:"failed"`
+	Detail map[string]any `json:"detail,omitempty"`
 }
+
+// detailer 是可选接口：导出器可额外暴露本路统计（排除计数、生效地址等）。
+type detailer interface{ Detail() map[string]any }
 
 // New 构造 Router。timeout 是单次导出超时，grace 是关闭时的冲刷上限。
 func New(
 	queueSize, workers int,
 	exporters []Exporter,
-	tracker *health.Tracker,
 	counters *metrics.Counters,
 	timeout, grace time.Duration,
 	log *slog.Logger,
@@ -78,7 +81,7 @@ func New(
 		queue:     make(chan Job, queueSize),
 		stop:      make(chan struct{}),
 		exporters: exporters,
-		tracker:   tracker,
+		trackers:  make(map[string]*health.Tracker, len(exporters)),
 		counters:  counters,
 		timeout:   timeout,
 		grace:     grace,
@@ -87,6 +90,8 @@ func New(
 	}
 	for _, e := range exporters {
 		r.stats[e.Name()] = &ExporterStat{Name: e.Name()}
+		// 每路一个独立状态机：一路挂掉不该把另一路也标红。
+		r.trackers[e.Name()] = health.New(2)
 	}
 	for i := 0; i < workers; i++ {
 		r.wg.Add(1)
@@ -140,16 +145,21 @@ func (r *Router) dispatch(j Job) {
 		if errors.Is(err, ErrSkip) {
 			continue
 		}
+		tr := r.trackers[e.Name()]
 		if err != nil {
 			r.counters.ForwardedFailed.Add(1)
 			r.bumpStat(e.Name(), false)
-			r.tracker.Failure()
+			if tr != nil {
+				tr.Failure()
+			}
 			r.logFailure(e.Name(), err)
 			continue
 		}
 		r.counters.ForwardedOK.Add(1)
 		r.bumpStat(e.Name(), true)
-		r.tracker.Success()
+		if tr != nil {
+			tr.Success()
+		}
 	}
 }
 
@@ -174,10 +184,32 @@ func (r *Router) ExporterStats() []ExporterStat {
 	defer r.statMu.Unlock()
 	out := make([]ExporterStat, 0, len(r.stats))
 	for _, st := range r.stats {
-		out = append(out, *st)
+		cp := *st
+		out = append(out, cp)
+	}
+	for _, e := range r.exporters {
+		if d, ok := e.(detailer); ok {
+			if st := r.stats[e.Name()]; st != nil {
+				st.Detail = d.Detail()
+			}
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+// Downstreams 返回各路下游的健康状态，供 /health 与面板使用。
+func (r *Router) Downstreams() map[string]health.Report {
+	out := make(map[string]health.Report, len(r.trackers))
+	for name, tr := range r.trackers {
+		out[name] = tr.Report()
+	}
+	return out
+}
+
+// Tracker 返回某一路的状态机，不存在返回 nil。
+func (r *Router) Tracker(name string) *health.Tracker {
+	return r.trackers[name]
 }
 
 // logFailure 做限速：每 30 秒最多一条，带累计值。

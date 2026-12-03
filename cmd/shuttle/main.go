@@ -1,5 +1,5 @@
 // Command shuttle 是 Lattice 的收集节点：接收 OTLP，向 Langfuse 与
-// （阶段 3 之后）OpenViking 分发。旁路、异步、fail-open。
+// OpenViking 分发。旁路、异步、fail-open。
 //
 // 子命令：
 //
@@ -9,7 +9,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -24,11 +23,11 @@ import (
 	"github.com/adrianandroid/lattice/shuttle/internal/config"
 	"github.com/adrianandroid/lattice/shuttle/internal/dashboard"
 	"github.com/adrianandroid/lattice/shuttle/internal/export"
-	"github.com/adrianandroid/lattice/shuttle/internal/health"
 	"github.com/adrianandroid/lattice/shuttle/internal/logbuf"
 	"github.com/adrianandroid/lattice/shuttle/internal/metrics"
 	"github.com/adrianandroid/lattice/shuttle/internal/route"
 	"github.com/adrianandroid/lattice/shuttle/internal/server"
+	"github.com/adrianandroid/lattice/shuttle/internal/settings"
 	"github.com/adrianandroid/lattice/shuttle/internal/version"
 )
 
@@ -57,48 +56,59 @@ func run() error {
 	log.Info("shuttle 启动", "version", version.String(), "listen", cfg.Listen, "ui", cfg.UIListen)
 
 	counters := &metrics.Counters{}
-	tracker := health.New(2)
 
-	var exporters []route.Exporter
-	if cfg.LangfuseEnabled() {
-		exporters = append(exporters, export.NewLangfuse(
-			cfg.LangfuseURL, cfg.LangfusePublicKey, cfg.LangfuseSecretKey, cfg.UpstreamTimeout))
-		log.Info("已注册 Langfuse 导出", "url", cfg.LangfuseURL, "timeout", cfg.UpstreamTimeout)
-	} else {
-		// 未配端点时整体 no-op：网关行为与没有 Lattice 完全一致。
-		log.Info("未配置 Langfuse 端点，只接收不转发")
+	// 运行期策略：settings.json 覆盖环境变量，面板写盘后原子热生效。
+	store, err := settings.New(cfg, cfg.DataDir)
+	if err != nil {
+		return fmt.Errorf("加载运行期配置失败: %w", err)
 	}
-
-	// 第二路：同一条 span 另存一份到 OpenViking，供语义检索。
-	// 两路互相独立：一路失败只计数，不影响另一路，也不影响响应。
-	if cfg.OpenVikingEnabled() {
-		exporters = append(exporters, export.NewOpenViking(
-			cfg.OpenVikingURL, cfg.OpenVikingKey, cfg.OpenVikingPrefix,
-			cfg.OpenVikingMode, cfg.OpenVikingWait, cfg.UpstreamTimeout))
-		log.Info("已注册 OpenViking 导出", "url", cfg.OpenVikingURL,
-			"prefix", cfg.OpenVikingPrefix, "mode", cfg.OpenVikingMode)
-	} else {
-		log.Info("未配置 OpenViking 端点，该路不导出")
+	if warn := store.PermWarn(); warn != "" {
+		log.Warn("配置文件权限过宽", "detail", warn)
 	}
+	snap := store.Snapshot()
+	log.Info("运行期配置已加载", "data_dir", cfg.DataDir,
+		"openviking", snap.OpenViking.URL, "langfuse", snap.Langfuse.URL,
+		"openviking_enabled", snap.OpenViking.Enabled(), "langfuse_enabled", snap.Langfuse.Enabled())
 
-	router := route.New(cfg.QueueSize, cfg.Workers, exporters, tracker, counters,
+	// 两路导出器恒定注册：是否投递由配置快照决定（未启用直接 ErrSkip）。
+	// 这样面板填上地址就能立刻生效，不用重启容器。
+	lf := export.NewLangfuse("", "", "", cfg.UpstreamTimeout)
+	lf.Store = store
+	ov := export.NewOpenViking("", "", "", "", false, cfg.UpstreamTimeout)
+	ov.Store = store
+
+	exporters := []route.Exporter{lf, ov}
+
+	router := route.New(cfg.QueueSize, cfg.Workers, exporters, counters,
 		cfg.UpstreamTimeout, cfg.ShutdownGrace, log)
 
-	dash := dashboard.New(counters, router, tracker, ring, version.String())
-	srv := server.New(cfg, log, counters, tracker, router, dash)
+	dash := dashboard.New(counters, router, router.Tracker("langfuse"), ring, version.String(), store)
+	srv := server.New(cfg, log, counters, router, dash)
 	srv.Start()
 
 	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 
-	select {
-	case s := <-sig:
-		log.Info("收到退出信号", "signal", s.String())
-	case err := <-srv.Errors():
-		log.Error("监听失败", "err", err)
-		srv.BeginShutdown()
-		router.Shutdown()
-		return err
+	for {
+		select {
+		case s := <-sig:
+			if s == syscall.SIGHUP {
+				// 直接改文件的人不用重启容器：重载失败保留旧快照。
+				if err := store.Reload(); err != nil {
+					log.Error("重载配置失败，保持旧配置", "err", err)
+				} else {
+					log.Info("已从 settings.json 重载配置")
+				}
+				continue
+			}
+			log.Info("收到退出信号", "signal", s.String())
+		case err := <-srv.Errors():
+			log.Error("监听失败", "err", err)
+			srv.BeginShutdown()
+			router.Shutdown()
+			return err
+		}
+		break
 	}
 
 	// 顺序不能变：先让上游停止投递，再关 listener，最后冲刷队列。
@@ -154,5 +164,3 @@ func probeAddr(listen string) string {
 	}
 	return net.JoinHostPort(host, port)
 }
-
-var _ = errors.Is

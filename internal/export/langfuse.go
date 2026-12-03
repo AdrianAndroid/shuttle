@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/adrianandroid/lattice/shuttle/internal/route"
+	"github.com/adrianandroid/lattice/shuttle/internal/settings"
 )
 
 // Langfuse 把原始 OTLP 负载原样转发给 Langfuse 的 OTLP 端点。
@@ -24,6 +25,8 @@ type Langfuse struct {
 	PublicKey string
 	SecretKey string
 	Client    *http.Client
+	// Store 非空时每次导出读原子快照，面板改地址后立即生效。
+	Store *settings.Store
 }
 
 // NewLangfuse 构造导出器。timeout 作用于单次请求。
@@ -44,12 +47,32 @@ func NewLangfuse(url, publicKey, secretKey string, timeout time.Duration) *Langf
 	}
 }
 
+// current 取这一路的有效配置。
+func (l *Langfuse) current() (url, pk, sk string) {
+	if l.Store != nil {
+		s := l.Store.Snapshot().Langfuse
+		return s.URL, s.PublicKey, s.SecretKey
+	}
+	return l.URL, l.PublicKey, l.SecretKey
+}
+
+// Detail 返回面板需要的本路统计。
+func (l *Langfuse) Detail() map[string]any {
+	url, pk, sk := l.current()
+	// 地址里可能带 project 路径，面板只显示到端点，便于核对但不出密钥。
+	return map[string]any{"enabled": url != "" && pk != "" && sk != "", "url": url}
+}
+
 // Name 返回下游名，用于日志与 /health。
 func (l *Langfuse) Name() string { return "langfuse" }
 
 // Export 把一批原始字节投递出去。
 func (l *Langfuse) Export(ctx context.Context, j route.Job) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, l.URL, bytes.NewReader(j.Body))
+	url, pk, sk := l.current()
+	if url == "" || pk == "" || sk == "" {
+		return route.ErrSkip
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(j.Body))
 	if err != nil {
 		return fmt.Errorf("构造请求失败: %w", err)
 	}
@@ -61,7 +84,7 @@ func (l *Langfuse) Export(ctx context.Context, j route.Job) error {
 	req.Header.Set("Content-Type", ct)
 	req.Header.Set("x-langfuse-ingestion-version", "4")
 	req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString(
-		[]byte(l.PublicKey+":"+l.SecretKey)))
+		[]byte(pk+":"+sk)))
 
 	resp, err := l.Client.Do(req)
 	if err != nil {

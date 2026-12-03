@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/adrianandroid/lattice/shuttle/internal/config"
 	"github.com/adrianandroid/lattice/shuttle/internal/route"
+	"github.com/adrianandroid/lattice/shuttle/internal/settings"
 )
 
 const otlpJSON = `{"resourceSpans":[{"resource":{"attributes":[
@@ -118,5 +120,55 @@ func TestOpenVikingSkipsEmbeddingSpans(t *testing.T) {
 	}
 	if hits != 0 {
 		t.Fatalf("embedding span 不该写入，实际写了 %d 次", hits)
+	}
+}
+
+// 追加规则要能挡住名字里不含 embed 的向量模型，并且计数可查。
+func TestOpenVikingAppendedRuleAndStats(t *testing.T) {
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_, _ = w.Write([]byte(`{"status":"ok","result":{}}`))
+	}))
+	defer srv.Close()
+
+	body := `{"resourceSpans":[{"resource":{"attributes":[
+	 {"key":"service.name","value":{"stringValue":"new-api"}}]},
+	 "scopeSpans":[{"spans":[
+	  {"traceId":"c1","spanId":"s1","name":"embeddings",
+	   "startTimeUnixNano":"1796229070000000000","endTimeUnixNano":"1796229071000000000",
+	   "attributes":[
+	    {"key":"gen_ai.request.model","value":{"stringValue":"BAAI/bge-m3"}},
+	    {"key":"gen_ai.usage.prompt_tokens","value":{"intValue":"12"}}]},
+	  {"traceId":"c2","spanId":"s2","name":"chat",
+	   "startTimeUnixNano":"1796229070000000000","endTimeUnixNano":"1796229071000000000",
+	   "attributes":[{"key":"gen_ai.request.model","value":{"stringValue":"ark-code-latest"}}]}]}]}]}`
+
+	dir := t.TempDir()
+	store, err := settings.New(config.Config{}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, k, p := srv.URL, "k", "viking://x"
+	if err := store.SaveOpenViking(settings.OpenVikingPatch{
+		URL: &u, APIKey: &k, Prefix: &p, Exclude: []string{"bge-m3"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	o := NewOpenViking("", "", "", "", false, time.Second)
+	o.Store = store
+	if err := o.Export(context.Background(), route.Job{Body: []byte(body), ContentType: "application/json"}); err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	if hits != 1 {
+		t.Fatalf("应只写 1 条（bge-m3 被追加规则挡住），实际 %d", hits)
+	}
+	d := o.Detail()
+	if d["excluded_total"].(int64) != 1 {
+		t.Fatalf("排除计数不对: %v", d["excluded_total"])
+	}
+	if d["writes_total"].(int64) != 1 {
+		t.Fatalf("写入计数不对: %v", d["writes_total"])
 	}
 }

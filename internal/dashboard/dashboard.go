@@ -1,13 +1,18 @@
-// Package dashboard 提供只读监控面板：队列曲线、计数器、下游状态、内存日志。
+// Package dashboard 提供监控面板与设置页：队列曲线、计数器、下游状态、
+// 内存日志，以及两路下游的运行期配置。
 //
-// 刻意不做的事：启停服务、改配置、清计数、浏览 trace 内容。
-// 服务本身无状态，写入口只会多一个需要鉴权的攻击面。
+// 边界：
+//   - 不做启停服务、不清计数、不浏览 trace 正文；
+//   - 设置写接口要求额外的写令牌（X-Write-Token），查看口令拿到也改不了；
+//   - 写接口只改 data/settings.json，进程内通过原子指针热生效。
 package dashboard
 
 import (
+	"context"
 	"embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"strconv"
@@ -18,6 +23,7 @@ import (
 	"github.com/adrianandroid/lattice/shuttle/internal/logbuf"
 	"github.com/adrianandroid/lattice/shuttle/internal/metrics"
 	"github.com/adrianandroid/lattice/shuttle/internal/route"
+	"github.com/adrianandroid/lattice/shuttle/internal/settings"
 )
 
 //go:embed web
@@ -44,10 +50,11 @@ type Server struct {
 	tracker  *health.Tracker
 	logs     *logbuf.Ring
 	version  string
+	store    *settings.Store
 }
 
 // New 创建面板。每秒采样一次，保留 300 点（5 分钟）。
-func New(c *metrics.Counters, r *route.Router, t *health.Tracker, logs *logbuf.Ring, version string) *Server {
+func New(c *metrics.Counters, r *route.Router, t *health.Tracker, logs *logbuf.Ring, version string, store *settings.Store) *Server {
 	s := &Server{
 		samples:  make([]Sample, 0, 300),
 		capacity: 300,
@@ -56,6 +63,7 @@ func New(c *metrics.Counters, r *route.Router, t *health.Tracker, logs *logbuf.R
 		tracker:  t,
 		logs:     logs,
 		version:  version,
+		store:    store,
 	}
 	go s.sampleLoop()
 	return s
@@ -93,6 +101,16 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/snapshot", s.handleSnapshot)
 	mux.HandleFunc("/api/logs", s.handleLogs)
 	mux.HandleFunc("/api/logs/stream", s.handleLogStream)
+
+	mux.HandleFunc("GET /api/settings", s.handleSettingsView)
+	mux.HandleFunc("PUT /api/settings/openviking", s.handleSaveOpenViking)
+	mux.HandleFunc("PUT /api/settings/langfuse", s.handleSaveLangfuse)
+	mux.HandleFunc("POST /api/settings/openviking/reset", s.handleResetOpenViking)
+	mux.HandleFunc("POST /api/settings/langfuse/reset", s.handleResetLangfuse)
+	mux.HandleFunc("POST /api/settings/preview", s.handlePreview)
+	mux.HandleFunc("POST /api/settings/probe", s.handleProbe)
+	mux.HandleFunc("GET /api/settings/audit", s.handleAudit)
+	mux.HandleFunc("POST /api/settings/write-token", s.handleRotateToken)
 }
 
 func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -102,10 +120,10 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	s.mu.RUnlock()
 
 	resp := map[string]any{
-		"samples":    samples,
-		"counters":   s.counters.Snapshot(),
-		"downstream": s.tracker.Report(),
-		"exporters":  s.router.ExporterStats(),
+		"samples":     samples,
+		"counters":    s.counters.Snapshot(),
+		"downstream":  s.router.Downstreams(),
+		"exporters":   s.router.ExporterStats(),
 		"version":    s.version,
 		"uptime":     time.Since(startedAt).Truncate(time.Second).String(),
 	}
@@ -172,3 +190,163 @@ func writeJSON(w http.ResponseWriter, v any) {
 }
 
 var startedAt = time.Now()
+
+// ---- 设置页 ----
+
+// requireWrite 校验写令牌。它是设置页唯一的写保护：
+// 查看口令（反代 Basic Auth 或 Bearer）拿到也改不了配置。
+func (s *Server) requireWrite(w http.ResponseWriter, r *http.Request) bool {
+	tok := r.Header.Get("X-Write-Token")
+	if s.store == nil {
+		writeErr(w, http.StatusServiceUnavailable, "配置存储未启用")
+		return false
+	}
+	if !s.store.CheckWriteToken(tok) {
+		writeErr(w, http.StatusUnauthorized, "写令牌无效或缺失")
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleSettingsView(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil {
+		writeErr(w, http.StatusServiceUnavailable, "配置存储未启用")
+		return
+	}
+	writeJSON(w, map[string]any{
+		"settings": s.store.View(),
+		"audit":    s.store.Audit(20),
+	})
+}
+
+func (s *Server) handleSaveOpenViking(w http.ResponseWriter, r *http.Request) {
+	if !s.requireWrite(w, r) {
+		return
+	}
+	var p settings.OpenVikingPatch
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&p); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error())
+		return
+	}
+	if err := s.store.SaveOpenViking(p); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "settings": s.store.View()})
+}
+
+func (s *Server) handleSaveLangfuse(w http.ResponseWriter, r *http.Request) {
+	if !s.requireWrite(w, r) {
+		return
+	}
+	var p settings.LangfusePatch
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&p); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error())
+		return
+	}
+	if err := s.store.SaveLangfuse(p); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "settings": s.store.View()})
+}
+
+func (s *Server) handleResetOpenViking(w http.ResponseWriter, r *http.Request) {
+	if !s.requireWrite(w, r) {
+		return
+	}
+	if err := s.store.ResetOpenViking(actorOf(r)); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "settings": s.store.View()})
+}
+
+func (s *Server) handleResetLangfuse(w http.ResponseWriter, r *http.Request) {
+	if !s.requireWrite(w, r) {
+		return
+	}
+	if err := s.store.ResetLangfuse(actorOf(r)); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "settings": s.store.View()})
+}
+
+// handlePreview 试算：给定模型名，返回命中的规则与是否会被排除。
+func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Model string `json:"model"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON")
+		return
+	}
+	snap := s.store.Snapshot()
+	rule, hit := settings.MatchExclude(body.Model, snap.OpenViking.Exclude)
+	writeJSON(w, map[string]any{
+		"model":   body.Model,
+		"excluded": hit,
+		"rule":    rule,
+		"rules":   snap.OpenViking.Exclude,
+	})
+}
+
+// handleProbe 测试连接。只读探活，绝不写数据。
+func (s *Server) handleProbe(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Target string `json:"target"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	snap := s.store.Snapshot()
+	switch body.Target {
+	case "openviking":
+		writeJSON(w, settings.ProbeOpenViking(ctx, snap.OpenViking.URL))
+	case "langfuse":
+		writeJSON(w, settings.ProbeLangfuse(ctx, snap.Langfuse.URL))
+	default:
+		writeErr(w, http.StatusBadRequest, "target 只能是 openviking 或 langfuse")
+	}
+}
+
+func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
+	n := 20
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if x, err := strconv.Atoi(v); err == nil && x > 0 && x <= 1000 {
+			n = x
+		}
+	}
+	writeJSON(w, map[string]any{"audit": s.store.Audit(n)})
+}
+
+func (s *Server) handleRotateToken(w http.ResponseWriter, r *http.Request) {
+	if !s.requireWrite(w, r) {
+		return
+	}
+	tok, err := s.store.RotateWriteToken()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// 明文只在这里返回一次。
+	writeJSON(w, map[string]any{"ok": true, "write_token": tok})
+}
+
+func actorOf(r *http.Request) string {
+	if a := r.Header.Get("X-Actor"); a != "" {
+		return a
+	}
+	return "panel"
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": msg})
+}
