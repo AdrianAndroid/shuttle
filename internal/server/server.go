@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/adrianandroid/lattice/shuttle/internal/arrivals"
 	"github.com/adrianandroid/lattice/shuttle/internal/config"
 	"github.com/adrianandroid/lattice/shuttle/internal/dashboard"
 	"github.com/adrianandroid/lattice/shuttle/internal/health"
@@ -47,6 +48,7 @@ func New(
 	counters *metrics.Counters,
 	router *route.Router,
 	dash *dashboard.Server,
+	arrivals *arrivals.Ring,
 ) *Server {
 	s := &Server{
 		cfg:       cfg,
@@ -62,6 +64,7 @@ func New(
 	ingestHandler := &ingest.Handler{
 		Router:   router,
 		Counters: counters,
+		Arrivals: arrivals,
 		MaxBody:  cfg.MaxBodyBytes,
 		Log:      log,
 	}
@@ -147,12 +150,12 @@ func (s *Server) Shutdown(ctx context.Context) {
 }
 
 type healthPayload struct {
-	Status     string                    `json:"status"`
-	Shutdown   bool                      `json:"shutdown"`
-	Version    string                    `json:"version"`
-	Uptime     string                    `json:"uptime"`
-	Downstream map[string]health.Report  `json:"downstream"`
-	Counters   metrics.Snapshot          `json:"counters"`
+	Status     string                   `json:"status"`
+	Shutdown   bool                     `json:"shutdown"`
+	Version    string                   `json:"version"`
+	Uptime     string                   `json:"uptime"`
+	Downstream map[string]health.Report `json:"downstream"`
+	Counters   metrics.Snapshot         `json:"counters"`
 }
 
 // handleHealth 恒 200（关闭中 503）。
@@ -169,11 +172,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(healthPayload{
-		Status:   state,
-		Shutdown: s.shutting.Load(),
-		Version:  version.String(),
-		Uptime:   time.Since(s.startedAt).Truncate(time.Second).String(),
+		Status:     state,
+		Shutdown:   s.shutting.Load(),
+		Version:    version.String(),
+		Uptime:     time.Since(s.startedAt).Truncate(time.Second).String(),
 		Downstream: s.router.Downstreams(),
-		Counters: s.counters.Snapshot(),
+		Counters:   s.counters.Snapshot(),
 	})
 }

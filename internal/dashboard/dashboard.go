@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/adrianandroid/lattice/shuttle/internal/arrivals"
 	"github.com/adrianandroid/lattice/shuttle/internal/health"
 	"github.com/adrianandroid/lattice/shuttle/internal/logbuf"
 	"github.com/adrianandroid/lattice/shuttle/internal/metrics"
@@ -51,10 +52,12 @@ type Server struct {
 	logs     *logbuf.Ring
 	version  string
 	store    *settings.Store
+	arrivals *arrivals.Ring
 }
 
-// New 创建面板。每秒采样一次，保留 300 点（5 分钟）。
-func New(c *metrics.Counters, r *route.Router, t *health.Tracker, logs *logbuf.Ring, version string, store *settings.Store) *Server {
+// New 创建面板。每秒采样一次，保留 300 点（5 分钟）；
+// 另持有到达流水环形（按消息追加，见 openspec 010）。
+func New(c *metrics.Counters, r *route.Router, t *health.Tracker, logs *logbuf.Ring, version string, store *settings.Store, arr *arrivals.Ring) *Server {
 	s := &Server{
 		samples:  make([]Sample, 0, 300),
 		capacity: 300,
@@ -64,6 +67,7 @@ func New(c *metrics.Counters, r *route.Router, t *health.Tracker, logs *logbuf.R
 		logs:     logs,
 		version:  version,
 		store:    store,
+		arrivals: arr,
 	}
 	go s.sampleLoop()
 	return s
@@ -119,11 +123,23 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	copy(samples, s.samples)
 	s.mu.RUnlock()
 
+	arrSamples, arrFilled := []arrivals.Sample{}, 0
+	arrCapacity := 0
+	if s.arrivals != nil {
+		arrSamples, arrFilled = s.arrivals.Snapshot()
+		arrCapacity = s.arrivals.Capacity()
+	}
+
 	resp := map[string]any{
-		"samples":     samples,
-		"counters":    s.counters.Snapshot(),
-		"downstream":  s.router.Downstreams(),
-		"exporters":   s.router.ExporterStats(),
+		"arrivals": map[string]any{
+			"capacity": arrCapacity,
+			"filled":   arrFilled,
+			"samples":  arrSamples,
+		},
+		"samples":    samples,
+		"counters":   s.counters.Snapshot(),
+		"downstream": s.router.Downstreams(),
+		"exporters":  s.router.ExporterStats(),
 		"version":    s.version,
 		"uptime":     time.Since(startedAt).Truncate(time.Second).String(),
 	}
@@ -285,10 +301,10 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 	snap := s.store.Snapshot()
 	rule, hit := settings.MatchExclude(body.Model, snap.OpenViking.Exclude)
 	writeJSON(w, map[string]any{
-		"model":   body.Model,
+		"model":    body.Model,
 		"excluded": hit,
-		"rule":    rule,
-		"rules":   snap.OpenViking.Exclude,
+		"rule":     rule,
+		"rules":    snap.OpenViking.Exclude,
 	})
 }
 

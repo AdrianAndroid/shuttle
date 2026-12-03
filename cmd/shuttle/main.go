@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/adrianandroid/lattice/shuttle/internal/arrivals"
 	"github.com/adrianandroid/lattice/shuttle/internal/config"
 	"github.com/adrianandroid/lattice/shuttle/internal/dashboard"
 	"github.com/adrianandroid/lattice/shuttle/internal/export"
@@ -92,8 +93,11 @@ func run() error {
 	router := route.New(cfg.QueueSize, cfg.Workers, exporters, counters,
 		cfg.UpstreamTimeout, cfg.ShutdownGrace, log)
 
-	dash := dashboard.New(counters, router, router.Tracker("langfuse"), ring, version.String(), store)
-	srv := server.New(cfg, log, counters, router, dash)
+	// 到达流水：按消息追加的定长环形，满了覆盖最老的（openspec 010）。
+	arrivalRing := arrivals.New(arrivals.DefaultCapacity)
+
+	dash := dashboard.New(counters, router, router.Tracker("langfuse"), ring, version.String(), store, arrivalRing)
+	srv := server.New(cfg, log, counters, router, dash, arrivalRing)
 	srv.Start()
 
 	sig := make(chan os.Signal, 1)

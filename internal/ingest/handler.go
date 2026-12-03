@@ -22,22 +22,24 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/adrianandroid/lattice/shuttle/internal/arrivals"
 	"github.com/adrianandroid/lattice/shuttle/internal/metrics"
 	"github.com/adrianandroid/lattice/shuttle/internal/route"
 )
 
 // Handler 处理 /v1/traces。
 type Handler struct {
-	Router      *route.Router
-	Counters    *metrics.Counters
-	MaxBody     int64
-	Log         *slog.Logger
+	Router   *route.Router
+	Counters *metrics.Counters
+	Arrivals *arrivals.Ring
+	MaxBody  int64
+	Log      *slog.Logger
 }
 
 const (
-	ctProto = "application/x-protobuf"
+	ctProto  = "application/x-protobuf"
 	ctProto2 = "application/protobuf"
-	ctJSON  = "application/json"
+	ctJSON   = "application/json"
 )
 
 // ServeHTTP 实现 http.Handler。
@@ -70,6 +72,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.Counters.Received.Add(1)
+	h.Counters.ReceivedBytes.Add(int64(len(body)))
+
+	// 到达流水：一批一条。写入是定长环形内的一次拷贝，纳秒级，
+	// 不分配、不 IO、不丢样，对上游 p50 无可见影响（见 openspec 010）。
+	if h.Arrivals != nil {
+		h.Arrivals.Push(time.Now().UnixMilli(), int64(len(body)), int64(h.Router.Depth()))
+	}
 
 	// 深拷贝一份给后台：r.Body 的缓冲会被复用，不能直接传引用。
 	payload := make([]byte, len(body))

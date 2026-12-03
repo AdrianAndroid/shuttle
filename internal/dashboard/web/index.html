@@ -22,6 +22,7 @@
   .card .label{color:var(--dim);font-size:12px;margin-bottom:6px}
   .card .value{font-size:26px;font-variant-numeric:tabular-nums;font-weight:600}
   .card .sub{color:var(--dim);font-size:12px;margin-top:4px;height:16px}
+  .card .sub.tall{height:auto;min-height:16px;line-height:1.5}
   .wide{grid-column:span 4}
   .wide.half{grid-column:span 2}
   canvas{width:100%;height:140px;display:block}
@@ -59,6 +60,18 @@
   </div>
 
   <div class="card wide half">
+    <div class="row"><h2>消息大小 · 最近 <span id="arrCap">1000</span> 条</h2><span class="pill" id="arrPeak">—</span></div>
+    <canvas id="sizeChart" height="140"></canvas>
+    <div class="sub tall" id="arrMeta">尚未收到数据</div>
+  </div>
+
+  <div class="card wide half">
+    <div class="row"><h2>到达间隔 · 距上一条</h2><span class="pill" id="gapMax">—</span></div>
+    <canvas id="gapChart" height="140"></canvas>
+    <div class="sub tall" id="gapMeta">尚未收到数据</div>
+  </div>
+
+  <div class="card wide half">
     <div class="row"><h2>下游</h2></div>
     <div class="ds">
       <div><div class="k">Langfuse</div><div class="v" id="dsState">unknown</div></div>
@@ -85,6 +98,7 @@
 <script>
 const $ = id => document.getElementById(id);
 let lastSnap = null;
+let lastArr = {capacity:0, filled:0, samples:[]};
 
 function fmt(n){ return n.toLocaleString('en-US'); }
 
@@ -134,6 +148,159 @@ async function tick(){
   $('healthText').textContent = alive ? '接收正常（/health 200）' : '下游不可达（/health 仍 200）';
 
   drawChart(d.samples||[]);
+
+  const arr = d.arrivals || {capacity:0, filled:0, samples:[]};
+  lastArr = arr;
+  updateArrivalMeta(arr, c.received_bytes||0);
+  drawSize(arr.samples||[]);
+  drawGap(arr.samples||[]);
+}
+
+function fmtBytes(n){
+  if(!n) return '0 B';
+  if(n < 1024) return n + ' B';
+  if(n < 1048576) return (n/1024).toFixed(1) + ' KB';
+  return (n/1048576).toFixed(2) + ' MB';
+}
+
+function fmtDur(ms){
+  if(!isFinite(ms) || ms <= 0) return '—';
+  const s = Math.round(ms/1000);
+  if(s < 60) return s + ' 秒';
+  const m = Math.floor(s/60), rs = s%60;
+  if(m < 60) return m + ' 分 ' + String(rs).padStart(2,'0') + ' 秒';
+  const h = Math.floor(m/60), rm = m%60;
+  return h + ' 时 ' + String(rm).padStart(2,'0') + ' 分';
+}
+
+function hhmmss(ts){
+  const d = new Date(ts);
+  return [d.getHours(),d.getMinutes(),d.getSeconds()].map(v=>String(v).padStart(2,'0')).join(':');
+}
+
+function updateArrivalMeta(arr, totalBytes){
+  const s = arr.samples || [];
+  const cap = arr.capacity || 0;
+  const filled = arr.filled || s.length;
+  $('arrCap').textContent = cap || 1000;
+
+  if(!s.length){
+    $('arrMeta').textContent = '尚未收到数据 · 已填充 0/' + (cap||1000);
+    $('gapMeta').textContent = '尚未收到数据';
+    $('arrPeak').textContent = '—';
+    $('gapMax').textContent = '—';
+    return;
+  }
+
+  const span = s[s.length-1].t - s[0].t;
+  const peak = Math.max(...s.map(x=>x.bytes));
+  $('arrPeak').textContent = '峰值 ' + fmtBytes(peak);
+  let meta = `已填充 ${filled}/${cap||1000} · 覆盖 ${fmtDur(span)} · 累计 ${fmtBytes(totalBytes)}`;
+  if(filled < cap) meta += ' · 未满，左侧空白不是故障';
+  $('arrMeta').textContent = meta;
+
+  const n = s.length;
+  if(n < 2){
+    $('gapMax').textContent = '—';
+    $('gapMeta').textContent = '只有 1 条，还算不出间隔';
+    return;
+  }
+  let maxGap = 0;
+  for(let i=1;i<n;i++) maxGap = Math.max(maxGap, s[i].t - s[i-1].t);
+  const perMin = span > 0 ? (n/(span/60000)) : 0;
+  $('gapMax').textContent = '最长 ' + Math.round(maxGap/1000) + ' 秒';
+  $('gapMeta').textContent =
+    `${n} 条 / ${fmtDur(span)} ≈ ${perMin.toFixed(perMin<1?2:1)} 条/分 · ${hhmmss(s[0].t)} → ${hhmmss(s[n-1].t)}`;
+}
+
+function prepCanvas(cv){
+  const w = cv.clientWidth, h = cv.clientHeight;
+  const dpr = window.devicePixelRatio || 1;
+  cv.width = w*dpr; cv.height = h*dpr;
+  const ctx = cv.getContext('2d');
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,w,h);
+  return {ctx, w, h};
+}
+
+const CH_TOP = 14, CH_BOTTOM = 16;
+
+function drawGrid(ctx, w, h){
+  ctx.strokeStyle = '#242a35'; ctx.lineWidth = 1;
+  const top = CH_TOP, bottom = h - CH_BOTTOM;
+  for(let i=0;i<=4;i++){
+    const y = bottom - (bottom-top)*i/4;
+    ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(w,y); ctx.stroke();
+  }
+}
+
+function drawEmpty(ctx, w, h, text){
+  ctx.fillStyle = '#5c6478';
+  ctx.font = '11px ui-monospace,monospace';
+  ctx.fillText(text, 8, h/2);
+}
+
+function drawTimeEdges(ctx, w, h, t0, t1){
+  ctx.fillStyle = '#5c6478'; ctx.font = '10px ui-monospace,monospace';
+  ctx.fillText(t0, 2, h-3);
+  const tw = ctx.measureText(t1).width;
+  ctx.fillText(t1, w-tw-2, h-3);
+}
+
+// 消息大小：一根柱 = 一条消息，x 轴是消息序号（等间距），不是时间轴。
+function drawSize(samples){
+  const cv = $('sizeChart'); if(!cv) return;
+  const {ctx, w, h} = prepCanvas(cv);
+  drawGrid(ctx, w, h);
+  if(!samples.length){ drawEmpty(ctx, w, h, '还没有消息到达'); return; }
+
+  const top = CH_TOP, bottom = h - CH_BOTTOM, span = bottom - top;
+  const max = Math.max(1, Math.max(...samples.map(s=>s.bytes)));
+  // 少量样本时不要画成大方块：柱宽上限 24px，条目多了自然收窄成细线。
+  const bw = w / samples.length;
+  const barW = Math.max(1, Math.min(24, bw * 0.8));
+
+  ctx.fillStyle = 'rgba(91,157,255,.72)';
+  samples.forEach((s,i)=>{
+    const bh = Math.max(1, span * (s.bytes/max));
+    ctx.fillRect(i*bw, bottom-bh, barW, bh);
+  });
+
+  ctx.fillStyle = '#5c6478'; ctx.font = '10px ui-monospace,monospace';
+  ctx.fillText(fmtBytes(max), 2, 10);
+  drawTimeEdges(ctx, w, h, hhmmss(samples[0].t), hhmmss(samples[samples.length-1].t));
+}
+
+// 到达间隔：这条距上一条多少秒。低而平 = 来得密；突然下坠 = 来了一波；一直很高 = 真的没流量。
+function drawGap(samples){
+  const cv = $('gapChart'); if(!cv) return;
+  const {ctx, w, h} = prepCanvas(cv);
+  drawGrid(ctx, w, h);
+  if(samples.length < 2){ drawEmpty(ctx, w, h, '至少 2 条才能算间隔'); return; }
+
+  const gaps = [];
+  for(let i=1;i<samples.length;i++){
+    gaps.push({t:samples[i].t, sec:(samples[i].t - samples[i-1].t)/1000});
+  }
+  const top = CH_TOP, bottom = h - CH_BOTTOM, span = bottom - top;
+  const max = Math.max(1, Math.max(...gaps.map(g=>g.sec)));
+  const stepX = w / Math.max(1, gaps.length-1);
+  const yOf = sec => bottom - span*(sec/max);
+
+  ctx.beginPath();
+  gaps.forEach((g,i)=>{
+    const x = gaps.length === 1 ? w/2 : i*stepX;
+    i ? ctx.lineTo(x, yOf(g.sec)) : ctx.moveTo(x, yOf(g.sec));
+  });
+  ctx.strokeStyle = '#f5b83d'; ctx.lineWidth = 1.6; ctx.stroke();
+  ctx.lineTo(gaps.length === 1 ? w/2 : w, bottom); ctx.lineTo(0, bottom); ctx.closePath();
+  const grad = ctx.createLinearGradient(0,top,0,bottom);
+  grad.addColorStop(0,'rgba(245,184,61,.22)'); grad.addColorStop(1,'rgba(245,184,61,0)');
+  ctx.fillStyle = grad; ctx.fill();
+
+  ctx.fillStyle = '#5c6478'; ctx.font = '10px ui-monospace,monospace';
+  ctx.fillText(Math.round(max) + ' s', 2, 10);
+  drawTimeEdges(ctx, w, h, hhmmss(samples[0].t), hhmmss(samples[samples.length-1].t));
 }
 
 function drawChart(samples){
@@ -146,7 +313,7 @@ function drawChart(samples){
 
   if(!samples.length) return;
   const vals = samples.map(s=>s.queue_depth);
-  const max = Math.max(8, Math.max(...vals)*1.2);
+  const max = Math.max(1, Math.max(...vals)*1.2);
   const stepX = w / Math.max(1, samples.length-1);
 
   ctx.strokeStyle = '#242a35'; ctx.lineWidth = 1;
@@ -191,7 +358,11 @@ function connectLogs(){
 tick();
 setInterval(tick, 1000);
 connectLogs();
-window.addEventListener('resize', ()=>{ if(lastSnap) drawChart(lastSnap.samples||[]); });
+window.addEventListener('resize', ()=>{
+  if(lastSnap) drawChart(lastSnap.samples||[]);
+  drawSize(lastArr.samples||[]);
+  drawGap(lastArr.samples||[]);
+});
 </script>
 </body>
 </html>
