@@ -88,3 +88,5 @@ go test ./...
 ## 排障
 
 线上出问题先看 **[docs/troubleshooting.md](docs/troubleshooting.md)**，里面是 30 秒健康巡检、症状→方向对照表、排查决策树，以及 2026-12-02 那次 **OpenViking 自激回路（embedding 回环）** 的完整复盘：怎么在 30 秒内判定、根因、已实施的修复与实测验证、以及还没堵上的失效边界。
+
+标签页图标为 `internal/dashboard/web/favicon.svg`（深色圆角底 + 蓝色梭形 + 引线），由 `embed web` 直接服务，改图标只需替换该文件。
