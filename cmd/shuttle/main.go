@@ -86,9 +86,9 @@ func run() error {
 
 	// 两路导出器恒定注册：是否投递由配置快照决定（未启用直接 ErrSkip）。
 	// 这样面板填上地址就能立刻生效，不用重启容器。
-	lf := export.NewLangfuse("", "", "", cfg.UpstreamTimeout)
+	lf := export.NewLangfuse("", "", "", cfg.TimeoutFor("langfuse"))
 	lf.Store = store
-	ov := export.NewOpenViking("", "", "", "", false, cfg.UpstreamTimeout)
+	ov := export.NewOpenViking("", "", "", "", false, cfg.TimeoutFor("openviking"))
 	ov.Store = store
 
 	ar := export.NewArchive(cfg.ArchiveDir, cfg.ArchiveEnabled, cfg.ArchiveMaxBytes)
@@ -99,6 +99,7 @@ func run() error {
 		QueueSize:   cfg.QueueSize,
 		Workers:     cfg.WorkersFor,
 		Timeout:     cfg.UpstreamTimeout,
+		Timeouts:    cfg.TimeoutFor,
 		Grace:       cfg.ShutdownGrace,
 		SpoolOnFull: cfg.SpoolOnFull,
 		SpoolDir:    cfg.SpoolDir,

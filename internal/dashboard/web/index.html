@@ -46,6 +46,10 @@
     border-top:1px dashed var(--line);color:#c3ccdd;font-size:11.5px;line-height:1.55}
   #tip .body .lb{color:var(--dim);font-size:10.5px;margin-bottom:3px}
   @media(max-width:900px){main{grid-template-columns:repeat(2,1fr)} .wide,.wide.half{grid-column:span 2}}
+table.lanes{width:100%;border-collapse:collapse;font-size:13px;margin-top:4px}
+table.lanes th{text-align:left;color:var(--dim);font-weight:500;padding:6px 8px;border-bottom:1px solid rgba(128,128,128,.25)}
+table.lanes td{padding:7px 8px;border-bottom:1px solid rgba(128,128,128,.12);font-variant-numeric:tabular-nums}
+table.lanes td.num{text-align:right}
 </style>
 </head>
 <body>
@@ -97,6 +101,11 @@
       <div><div class="k">运行时长</div><div class="v" id="up2">—</div></div>
       <div><div class="k">采样点</div><div class="v" id="points">0</div></div>
     </div>
+  </div>
+
+  <div class="card wide">
+    <div class="row"><h2>泳道与存档</h2><span class="pill" id="spoolPill">spool —</span></div>
+    <table class="lanes"><thead><tr><th>泳道</th><th>成功</th><th>失败</th><th>待发</th><th>spool</th><th>详情</th></tr></thead><tbody id="laneRows"></tbody></table>
   </div>
 
   <div class="card wide">
@@ -169,6 +178,7 @@ async function tick(){
   $('healthDot').className = 'dot ' + (alive?'ok':'bad');
   $('healthText').textContent = alive ? '接收正常（/health 200）' : '下游不可达（/health 仍 200）';
 
+  renderLanes(d);
   drawChart(d.samples||[]);
 
   const arr = d.arrivals || {capacity:0, filled:0, samples:[]};
@@ -176,6 +186,30 @@ async function tick(){
   updateArrivalMeta(arr, c.received_bytes||0);
   drawSize(arr.samples||[], hoverSize);
   drawGap(arr.samples||[], hoverGap);
+}
+
+function renderLanes(d){
+  const spool = d.spool || {};
+  let sf = 0, sb = 0;
+  const rows = (d.exporters||[]).map(e => {
+    const sp = spool[e.name] || {};
+    sf += sp.files || 0; sb += sp.bytes || 0;
+    const det = e.detail || {};
+    let detail = '通畅';
+    if (e.name === 'archive') {
+      detail = `今日 ${det.files_today||0} 个 · 累计 ${det.files_total||0} 个 · ${fmtBytes(det.bytes_total||0)}`;
+      if (det.over_limit) detail += ' <span style="color:#e8a33d">超 200G 告警线</span>';
+    } else if (sp.files) {
+      detail = `积压 ${sp.files} 个 · ${fmtBytes(sp.bytes||0)}，补投中`;
+    } else if (e.failed) {
+      detail = '<span style="color:#e05a5a">最近有失败，看下方日志</span>';
+    }
+    const failed = e.failed ? `<span style="color:#e05a5a">${e.failed}</span>` : '0';
+    const depth = e.depth ? `<span style="color:#e8a33d">${e.depth}</span>` : '0';
+    return `<tr><td>${e.name}</td><td class="num">${e.ok}</td><td class="num">${failed}</td><td class="num">${depth}</td><td class="num">${sp.files||0}</td><td>${detail}</td></tr>`;
+  }).join('');
+  $('laneRows').innerHTML = rows;
+  $('spoolPill').textContent = `spool 总计 ${sf} 个 / ${fmtBytes(sb)}`;
 }
 
 function fmtBytes(n){

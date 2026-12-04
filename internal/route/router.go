@@ -56,7 +56,8 @@ type lane struct {
 	tracker *health.Tracker
 	dropped atomic.Int64
 
-	spool *spoolQueue
+	spool   *spoolQueue
+	timeout time.Duration
 
 	statMu sync.Mutex
 	stat   ExporterStat
@@ -96,6 +97,7 @@ type Options struct {
 	QueueSize   int
 	Workers     func(lane string) int
 	Timeout     time.Duration
+	Timeouts    func(lane string) time.Duration
 	Grace       time.Duration
 	SpoolOnFull bool
 	SpoolDir    string
@@ -120,11 +122,17 @@ func New(exporters []Exporter, counters *metrics.Counters, opt Options) *Router 
 			stop:     make(chan struct{}),
 			tracker:  health.New(2),
 			stat:     ExporterStat{Name: e.Name()},
+			timeout:  opt.Timeout,
 		}
 		// archive 不接 spool：它挂到 spool 上会「写盘失败 → 进 spool → 补投又写盘」
 		// 自喂自循环，磁盘越满越糟。spool 只做网络下游的兜底。
 		if opt.SpoolOnFull && opt.SpoolDir != "" && e.Name() != "archive" {
 			l.spool = newSpoolQueue(opt.SpoolDir, l.name, opt.SpoolMax, opt.SpoolTTL, opt.Log)
+		}
+		if opt.Timeouts != nil {
+			if d := opt.Timeouts(e.Name()); d > 0 {
+				l.timeout = d
+			}
 		}
 		workers := 2
 		if opt.Workers != nil && opt.Workers(l.name) >= 0 {
@@ -209,7 +217,7 @@ func (r *Router) worker(l *lane, id int) {
 }
 
 func (r *Router) deliver(l *lane, j *Job) {
-	ctx, cancel := context.WithTimeout(context.Background(), r.timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), l.timeout)
 	err := l.exporter.Export(ctx, j)
 	cancel()
 	if errors.Is(err, ErrSkip) {

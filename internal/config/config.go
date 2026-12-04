@@ -34,6 +34,9 @@ type Config struct {
 	OpenVikingWait   bool
 
 	UpstreamTimeout time.Duration
+	// TimeoutBySink 按下游覆盖单次请求超时；未设置的沿用 UpstreamTimeout。
+	// embedding 类下游（OpenViking）一次写入远不止 2s，必须单独放宽。
+	TimeoutBySink map[string]time.Duration
 	// QueueSize 是每一条下游泳道的队列深度（017 起按下游拆队列）。
 	QueueSize int
 	// Workers 是缺省并发；WorkersBySink 按下游名覆盖。
@@ -89,6 +92,9 @@ func Load() (Config, error) {
 
 	var err error
 	if c.UpstreamTimeout, err = getdur("LATTICE_UPSTREAM_TIMEOUT", 2*time.Second); err != nil {
+		return c, err
+	}
+	if c.TimeoutBySink, err = loadTimeouts(); err != nil {
 		return c, err
 	}
 	if c.ShutdownGrace, err = getdur("LATTICE_SHUTDOWN_GRACE", 5*time.Second); err != nil {
@@ -186,6 +192,32 @@ func (c Config) LangfuseEnabled() bool {
 }
 
 // loadWorkers 解析每路并发。形如 LATTICE_WORKERS_LANGFUSE=8。
+
+// loadTimeouts 读 LATTICE_TIMEOUT_<LANE>，未设置记 0（表示沿用缺省）。
+func loadTimeouts() (map[string]time.Duration, error) {
+	out := map[string]time.Duration{"langfuse": 0, "openviking": 0, "archive": 0}
+	for lane := range out {
+		key := "LATTICE_TIMEOUT_" + strings.ToUpper(strings.ReplaceAll(lane, "-", "_"))
+		d, err := getdur(key, 0)
+		if err != nil {
+			return nil, err
+		}
+		if d < 0 {
+			return nil, fmt.Errorf("%s 不能为负", key)
+		}
+		out[lane] = d
+	}
+	return out, nil
+}
+
+// TimeoutFor 返回某一路生效的单次超时。
+func (c Config) TimeoutFor(lane string) time.Duration {
+	if d, ok := c.TimeoutBySink[lane]; ok && d > 0 {
+		return d
+	}
+	return c.UpstreamTimeout
+}
+
 func loadWorkers(def int) (map[string]int, error) {
 	out := map[string]int{
 		"langfuse":   def,
