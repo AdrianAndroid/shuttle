@@ -91,7 +91,7 @@ func run() error {
 	ov := export.NewOpenViking("", "", "", "", false, cfg.TimeoutFor("openviking"))
 	ov.Store = store
 
-	ar := export.NewArchive(cfg.ArchiveDir, cfg.ArchiveEnabled, cfg.ArchiveMaxBytes)
+	ar := export.NewArchive(cfg.ArchiveDir, cfg.ArchiveEnabled, cfg.ArchiveCompress, cfg.ArchiveMaxBytes)
 
 	exporters := []route.Exporter{lf, ov, ar}
 

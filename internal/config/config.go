@@ -52,6 +52,7 @@ type Config struct {
 
 	// 全量存档：每条进来的数据原样落一份，永久保留。
 	ArchiveEnabled  bool
+	ArchiveCompress bool
 	ArchiveDir      string
 	ArchiveMaxBytes int64
 
@@ -123,6 +124,9 @@ func Load() (Config, error) {
 		return c, err
 	}
 	c.ArchiveDir = getenv("LATTICE_ARCHIVE_DIR", filepath.Join(c.DataDir, "archive"))
+	if c.ArchiveCompress, err = getbool("LATTICE_ARCHIVE_COMPRESS", true); err != nil {
+		return c, err
+	}
 	if c.ArchiveMaxBytes, err = getint64("LATTICE_ARCHIVE_MAX_BYTES", 200<<30); err != nil {
 		return c, err
 	}

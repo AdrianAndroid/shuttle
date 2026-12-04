@@ -4,6 +4,7 @@ package export
 import (
 	"compress/gzip"
 	"context"
+	"io"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -22,8 +23,9 @@ import (
 // 用途：① 任何时候都能回答「某天的数据还在不在」
 //      ② 以后接新的分析服务，可以按日期重放历史
 type Archive struct {
-	Dir     string
-	Enabled bool
+	Dir      string
+	Enabled  bool
+	Compress bool
 	MaxBytes int64
 
 	bytesTotal atomic.Int64
@@ -36,8 +38,8 @@ type Archive struct {
 }
 
 // NewArchive 构造存档 sink。maxBytes 只用于告警，不触发删除。
-func NewArchive(dir string, enabled bool, maxBytes int64) *Archive {
-	a := &Archive{Dir: dir, Enabled: enabled, MaxBytes: maxBytes}
+func NewArchive(dir string, enabled, compress bool, maxBytes int64) *Archive {
+	a := &Archive{Dir: dir, Enabled: enabled, Compress: compress, MaxBytes: maxBytes}
 	if enabled {
 		a.bytesTotal.Store(scanSize(dir))
 	}
@@ -60,15 +62,30 @@ func (a *Archive) Export(_ context.Context, j *route.Job) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	name := fmt.Sprintf("%s-%s-%s-%s.json.gz",
-		safe(j.Source), safe(j.Kind), at.Format("150405"), safe(j.ID))
+	ext := ".json.gz"
+	if !a.Compress {
+		ext = ".json"
+	}
+	name := fmt.Sprintf("%s-%s-%s-%s%s",
+		safe(j.Source), safe(j.Kind), at.Format("150405"), safe(j.ID), ext)
 	path := filepath.Join(dir, name)
 
 	f, err := os.Create(path)
 	if err != nil {
 		return err
 	}
-	zw := gzip.NewWriter(f)
+	var w io.Writer = f
+	var zw *gzip.Writer
+	if a.Compress {
+		zw = gzip.NewWriter(f)
+		w = zw
+	}
+	closeW := func() error {
+		if zw != nil {
+			return zw.Close()
+		}
+		return nil
+	}
 	head := map[string]any{
 		"id":           j.ID,
 		"kind":         j.Kind,
@@ -78,20 +95,20 @@ func (a *Archive) Export(_ context.Context, j *route.Job) error {
 		"received_at":  at.Format(time.RFC3339Nano),
 		"bytes":        len(j.Body),
 	}
-	enc := json.NewEncoder(zw)
+	enc := json.NewEncoder(w)
 	if err := enc.Encode(head); err != nil {
-		zw.Close()
+		closeW()
 		f.Close()
 		os.Remove(path)
 		return err
 	}
-	if _, err := zw.Write(j.Body); err != nil {
-		zw.Close()
+	if _, err := w.Write(j.Body); err != nil {
+		closeW()
 		f.Close()
 		os.Remove(path)
 		return err
 	}
-	if err := zw.Close(); err != nil {
+	if err := closeW(); err != nil {
 		f.Close()
 		os.Remove(path)
 		return err
