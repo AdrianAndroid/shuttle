@@ -80,7 +80,9 @@ func run() error {
 	snap := store.Snapshot()
 	log.Info("运行期配置已加载", "data_dir", cfg.DataDir,
 		"openviking", snap.OpenViking.URL, "langfuse", snap.Langfuse.URL,
-		"openviking_enabled", snap.OpenViking.Enabled(), "langfuse_enabled", snap.Langfuse.Enabled())
+		"openviking_enabled", snap.OpenViking.Enabled(), "langfuse_enabled", snap.Langfuse.Enabled(),
+		"queue", cfg.QueueSize, "spool", cfg.SpoolDir,
+		"archive", cfg.ArchiveDir, "archive_enabled", cfg.ArchiveEnabled)
 
 	// 两路导出器恒定注册：是否投递由配置快照决定（未启用直接 ErrSkip）。
 	// 这样面板填上地址就能立刻生效，不用重启容器。
@@ -89,10 +91,36 @@ func run() error {
 	ov := export.NewOpenViking("", "", "", "", false, cfg.UpstreamTimeout)
 	ov.Store = store
 
-	exporters := []route.Exporter{lf, ov}
+	ar := export.NewArchive(cfg.ArchiveDir, cfg.ArchiveEnabled, cfg.ArchiveMaxBytes)
 
-	router := route.New(cfg.QueueSize, cfg.Workers, exporters, counters,
-		cfg.UpstreamTimeout, cfg.ShutdownGrace, log)
+	exporters := []route.Exporter{lf, ov, ar}
+
+	router := route.New(exporters, counters, route.Options{
+		QueueSize:   cfg.QueueSize,
+		Workers:     cfg.WorkersFor,
+		Timeout:     cfg.UpstreamTimeout,
+		Grace:       cfg.ShutdownGrace,
+		SpoolOnFull: cfg.SpoolOnFull,
+		SpoolDir:    cfg.SpoolDir,
+		SpoolMax:    cfg.SpoolMaxBytes,
+		SpoolTTL:    cfg.SpoolTTL,
+		Log:         log,
+	})
+
+	// 用量统计：按天 JSONL 落盘，独立于 new-api 的日志生命周期（openspec 016）。
+	usageStore, err := usage.New(cfg.DataDir, log)
+	if err != nil {
+		return fmt.Errorf("初始化用量统计失败: %w", err)
+	}
+	defer usageStore.Close()
+
+	syncer := &usage.Syncer{
+		BaseURL: cfg.UsageSyncURL,
+		Token:   cfg.UsageSyncToken,
+		Store:   usageStore,
+		Log:     log,
+	}
+	(&usage.Scheduler{Syncer: syncer, Log: log}).Start(context.Background())
 
 	// 用量统计：按天 JSONL 落盘，独立于 new-api 的日志生命周期（openspec 016）。
 	usageStore, err := usage.New(cfg.DataDir, log)

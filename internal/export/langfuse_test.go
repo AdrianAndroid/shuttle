@@ -28,7 +28,7 @@ func TestLangfuseHeaderAndBodyContract(t *testing.T) {
 
 	raw := []byte{0x0a, 0x02, 0x08, 0x01, 0xff, 0x00, 0x7f}
 	lf := NewLangfuse(srv.URL, "pk-lf-test", "sk-lf-test", 2*time.Second)
-	err := lf.Export(context.Background(), route.Job{
+	err := lf.Export(context.Background(), &route.Job{
 		Body:        raw,
 		ContentType: "application/x-protobuf",
 	})
@@ -58,7 +58,7 @@ func TestLangfuseNon2xxIsError(t *testing.T) {
 	defer srv.Close()
 
 	lf := NewLangfuse(srv.URL, "pk", "sk", time.Second)
-	if err := lf.Export(context.Background(), route.Job{Body: []byte{1}}); err == nil {
+	if err := lf.Export(context.Background(), &route.Job{Body: []byte{1}}); err == nil {
 		t.Fatal("期望错误，得到 nil")
 	}
 }
@@ -72,7 +72,7 @@ func TestLangfuseTimeoutIsBounded(t *testing.T) {
 
 	lf := NewLangfuse(srv.URL, "pk", "sk", 50*time.Millisecond)
 	start := time.Now()
-	err := lf.Export(context.Background(), route.Job{Body: []byte{1}})
+	err := lf.Export(context.Background(), &route.Job{Body: []byte{1}})
 	if err == nil {
 		t.Fatal("期望超时错误，得到 nil")
 	}

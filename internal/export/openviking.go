@@ -121,13 +121,13 @@ type spanInfo struct {
 }
 
 // Export 解码一批 OTLP，逐条 span 写入。
-func (o *OpenViking) Export(ctx context.Context, j route.Job) error {
+func (o *OpenViking) Export(ctx context.Context, j *route.Job) error {
 	cfg := o.current()
 	if cfg.url == "" || cfg.key == "" {
 		return route.ErrSkip
 	}
 
-	spans, err := decodeSpans(j)
+	spans, err := decodeSpans(*j)
 	if err != nil {
 		return fmt.Errorf("解码 OTLP 失败: %w", err)
 	}

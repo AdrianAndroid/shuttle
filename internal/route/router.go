@@ -1,11 +1,14 @@
-// Package route 负责「接收」与「分发」之间的那道队列。
+// Package route 负责「接收」与「分发」之间的那几道队列。
 //
-// 结构不可省：没有队列就只能是「收到即转发」，下游慢 2 秒，
-// 发送方的 POST 就挂 2 秒——旁路的故障被重新拉回上游。
+// 017 之前只有一条队列，所有下游共享：任何一路慢，整条队列跟着堵。
+// 现在每条下游一条独立泳道（lane），各有自己的队列、并发和积压；
+// 队满不再直接丢，而是写进 spool 由后台补投。
 package route
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"sort"
@@ -21,41 +24,42 @@ import (
 // 既不算成功也不算失败，避免把「跳过」记成下游健康信号。
 var ErrSkip = errors.New("skipped")
 
-// Job 是一批待导出的原始负载。
+// Job 是一批待分发的原始负载。
 //
 // Body 保持原始字节：重新序列化会丢未知字段，JSON 输入还会退化。
+// 队列里只传 *Job，多路共享同一份字节，全部消费完才回收。
 type Job struct {
-	Body        []byte
+	ID          string
+	Kind        string
+	Source      string
+	Path        string
 	ContentType string
+	Body        []byte
 	ReceivedAt  time.Time
+	Meta        map[string]string
 }
 
 // Exporter 是一路下游。
 type Exporter interface {
 	Name() string
-	Export(ctx context.Context, j Job) error
+	Export(ctx context.Context, j *Job) error
 }
 
-// Router 持有队列与 worker。
-type Router struct {
-	queue     chan Job
-	stop      chan struct{}
-	exporters []Exporter
-	trackers  map[string]*health.Tracker
-	counters  *metrics.Counters
-	timeout   time.Duration
-	grace     time.Duration
-	log       *slog.Logger
+// lane 是一条下游泳道。队列、并发、健康状态、spool 全在这条线上闭环。
+type lane struct {
+	name     string
+	exporter Exporter
+	q        chan *Job
+	stop     chan struct{}
+	wg       sync.WaitGroup
 
-	wg      sync.WaitGroup
-	closing atomic.Bool
+	tracker *health.Tracker
+	dropped atomic.Int64
 
-	failMu      sync.Mutex
-	failPending int64
-	lastFailLog time.Time
+	spool *spoolQueue
 
 	statMu sync.Mutex
-	stats  map[string]*ExporterStat
+	stat   ExporterStat
 }
 
 // ExporterStat 是单路下游的累计结果，面板按名字展示。
@@ -63,136 +67,193 @@ type ExporterStat struct {
 	Name   string         `json:"name"`
 	OK     int64          `json:"ok"`
 	Failed int64          `json:"failed"`
+	Dropped int64         `json:"dropped"`
+	Depth  int            `json:"depth"`
 	Detail map[string]any `json:"detail,omitempty"`
 }
 
 // detailer 是可选接口：导出器可额外暴露本路统计（排除计数、生效地址等）。
 type detailer interface{ Detail() map[string]any }
 
-// New 构造 Router。timeout 是单次导出超时，grace 是关闭时的冲刷上限。
-func New(
-	queueSize, workers int,
-	exporters []Exporter,
-	counters *metrics.Counters,
-	timeout, grace time.Duration,
-	log *slog.Logger,
-) *Router {
+// Router 持有多条泳道。
+type Router struct {
+	lanes    []*lane
+	counters *metrics.Counters
+	timeout  time.Duration
+	grace    time.Duration
+	log      *slog.Logger
+
+	wg      sync.WaitGroup
+	closing atomic.Bool
+
+	failMu      sync.Mutex
+	failPending int64
+	lastFailLog time.Time
+}
+
+// Options 是 Router 的构造参数。
+type Options struct {
+	QueueSize   int
+	Workers     func(lane string) int
+	Timeout     time.Duration
+	Grace       time.Duration
+	SpoolOnFull bool
+	SpoolDir    string
+	SpoolMax    int64
+	SpoolTTL    time.Duration
+	Log         *slog.Logger
+}
+
+// New 构造 Router 并按泳道启动 worker。
+func New(exporters []Exporter, counters *metrics.Counters, opt Options) *Router {
 	r := &Router{
-		queue:     make(chan Job, queueSize),
-		stop:      make(chan struct{}),
-		exporters: exporters,
-		trackers:  make(map[string]*health.Tracker, len(exporters)),
-		counters:  counters,
-		timeout:   timeout,
-		grace:     grace,
-		log:       log,
-		stats:     make(map[string]*ExporterStat, len(exporters)),
+		counters: counters,
+		timeout:  opt.Timeout,
+		grace:    opt.Grace,
+		log:      opt.Log,
 	}
 	for _, e := range exporters {
-		r.stats[e.Name()] = &ExporterStat{Name: e.Name()}
-		// 每路一个独立状态机：一路挂掉不该把另一路也标红。
-		r.trackers[e.Name()] = health.New(2)
-	}
-	for i := 0; i < workers; i++ {
-		r.wg.Add(1)
-		go r.worker(i)
+		l := &lane{
+			name:     e.Name(),
+			exporter: e,
+			q:        make(chan *Job, opt.QueueSize),
+			stop:     make(chan struct{}),
+			tracker:  health.New(2),
+			stat:     ExporterStat{Name: e.Name()},
+		}
+		// archive 不接 spool：它挂到 spool 上会「写盘失败 → 进 spool → 补投又写盘」
+		// 自喂自循环，磁盘越满越糟。spool 只做网络下游的兜底。
+		if opt.SpoolOnFull && opt.SpoolDir != "" && e.Name() != "archive" {
+			l.spool = newSpoolQueue(opt.SpoolDir, l.name, opt.SpoolMax, opt.SpoolTTL, opt.Log)
+		}
+		workers := 2
+		if opt.Workers != nil && opt.Workers(l.name) >= 0 {
+			workers = opt.Workers(l.name)
+		}
+		for i := 0; i < workers; i++ {
+			l.wg.Add(1)
+			r.wg.Add(1)
+			go r.worker(l, i)
+		}
+		if l.spool != nil {
+			l.spool.start(r, l)
+		}
+		r.lanes = append(r.lanes, l)
 	}
 	return r
 }
 
-// Enqueue 非阻塞入队。队满直接丢弃并计数，绝不等待。
+// Enqueue 把同一份 Job 投给每条泳道，全程非阻塞。
 //
 // 这是全项目的核心契约：调用方是 new-api 的请求协程，
 // 在这里多等一毫秒，就是网关 p99 多一毫秒。
 //
-// 注意 select 里的 default：少了它，队满瞬间调用方就被挂住。
-func (r *Router) Enqueue(j Job) bool {
+// 某一路满了只影响这一路：先写 spool，写不进才丢弃并计数。
+func (r *Router) Enqueue(j *Job) bool {
 	if r.closing.Load() {
 		r.counters.Dropped.Add(1)
 		return false
 	}
-	select {
-	case r.queue <- j:
-		r.counters.QueueDepth.Store(int64(len(r.queue)))
-		return true
-	default:
-		r.counters.Dropped.Add(1)
-		return false
+	if j.ID == "" {
+		j.ID = NewID()
 	}
+	any := false
+	for _, l := range r.lanes {
+		select {
+		case l.q <- j:
+			any = true
+		default:
+			l.dropped.Add(1)
+			r.counters.Dropped.Add(1)
+			if l.spool != nil {
+				l.spool.save(j)
+			}
+		}
+	}
+	if any {
+		r.counters.QueueDepth.Store(int64(r.Depth()))
+	}
+	return any
 }
 
-// Depth 返回当前队列深度。
-func (r *Router) Depth() int { return len(r.queue) }
+// Depth 返回所有泳道的总深度。
+func (r *Router) Depth() int {
+	n := 0
+	for _, l := range r.lanes {
+		n += len(l.q)
+	}
+	return n
+}
 
-func (r *Router) worker(id int) {
+// DepthByLane 返回每条泳道的当前深度，面板按名字展示。
+func (r *Router) DepthByLane() map[string]int {
+	out := make(map[string]int, len(r.lanes))
+	for _, l := range r.lanes {
+		out[l.name] = len(l.q)
+	}
+	return out
+}
+
+func (r *Router) worker(l *lane, id int) {
+	defer l.wg.Done()
 	defer r.wg.Done()
 	for {
 		select {
-		case j := <-r.queue:
-			r.counters.QueueDepth.Store(int64(len(r.queue)))
-			r.dispatch(j)
-		case <-r.stop:
+		case j := <-l.q:
+			r.counters.QueueDepth.Store(int64(r.Depth()))
+			r.deliver(l, j)
+		case <-l.stop:
 			return
 		}
 	}
 }
 
-func (r *Router) dispatch(j Job) {
-	for _, e := range r.exporters {
-		ctx, cancel := context.WithTimeout(context.Background(), r.timeout)
-		err := e.Export(ctx, j)
-		cancel()
-		if errors.Is(err, ErrSkip) {
-			continue
-		}
-		tr := r.trackers[e.Name()]
-		if err != nil {
-			r.counters.ForwardedFailed.Add(1)
-			r.bumpStat(e.Name(), false)
-			if tr != nil {
-				tr.Failure()
-			}
-			r.logFailure(e.Name(), err)
-			continue
-		}
-		r.counters.ForwardedOK.Add(1)
-		r.bumpStat(e.Name(), true)
-		if tr != nil {
-			tr.Success()
-		}
+func (r *Router) deliver(l *lane, j *Job) {
+	ctx, cancel := context.WithTimeout(context.Background(), r.timeout)
+	err := l.exporter.Export(ctx, j)
+	cancel()
+	if errors.Is(err, ErrSkip) {
+		return
 	}
+	if err != nil {
+		r.counters.ForwardedFailed.Add(1)
+		l.bump(false)
+		l.tracker.Failure()
+		if l.spool != nil {
+			// 下游抖动先落盘，不把失败算成终局；补投会再记结果。
+			l.spool.save(j)
+		}
+		r.logFailure(l.name, err)
+		return
+	}
+	r.counters.ForwardedOK.Add(1)
+	l.bump(true)
+	l.tracker.Success()
 }
 
-func (r *Router) bumpStat(name string, ok bool) {
-	r.statMu.Lock()
-	defer r.statMu.Unlock()
-	st := r.stats[name]
-	if st == nil {
-		st = &ExporterStat{Name: name}
-		r.stats[name] = st
-	}
+func (l *lane) bump(ok bool) {
+	l.statMu.Lock()
+	defer l.statMu.Unlock()
 	if ok {
-		st.OK++
+		l.stat.OK++
 	} else {
-		st.Failed++
+		l.stat.Failed++
 	}
 }
 
 // ExporterStats 返回各路的累计结果，顺序按名字稳定排序。
 func (r *Router) ExporterStats() []ExporterStat {
-	r.statMu.Lock()
-	defer r.statMu.Unlock()
-	out := make([]ExporterStat, 0, len(r.stats))
-	for _, st := range r.stats {
-		cp := *st
-		out = append(out, cp)
-	}
-	for _, e := range r.exporters {
-		if d, ok := e.(detailer); ok {
-			if st := r.stats[e.Name()]; st != nil {
-				st.Detail = d.Detail()
-			}
+	out := make([]ExporterStat, 0, len(r.lanes))
+	for _, l := range r.lanes {
+		l.statMu.Lock()
+		st := l.stat
+		l.statMu.Unlock()
+		st.Dropped = l.dropped.Load()
+		st.Depth = len(l.q)
+		if d, ok := l.exporter.(detailer); ok {
+			st.Detail = d.Detail()
 		}
+		out = append(out, st)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -200,16 +261,32 @@ func (r *Router) ExporterStats() []ExporterStat {
 
 // Downstreams 返回各路下游的健康状态，供 /health 与面板使用。
 func (r *Router) Downstreams() map[string]health.Report {
-	out := make(map[string]health.Report, len(r.trackers))
-	for name, tr := range r.trackers {
-		out[name] = tr.Report()
+	out := make(map[string]health.Report, len(r.lanes))
+	for _, l := range r.lanes {
+		out[l.name] = l.tracker.Report()
 	}
 	return out
 }
 
 // Tracker 返回某一路的状态机，不存在返回 nil。
 func (r *Router) Tracker(name string) *health.Tracker {
-	return r.trackers[name]
+	for _, l := range r.lanes {
+		if l.name == name {
+			return l.tracker
+		}
+	}
+	return nil
+}
+
+// SpoolStats 返回各泳道 spool 的文件数与字节数，面板展示积压。
+func (r *Router) SpoolStats() map[string]SpoolStat {
+	out := make(map[string]SpoolStat, len(r.lanes))
+	for _, l := range r.lanes {
+		if l.spool != nil {
+			out[l.name] = l.spool.stat()
+		}
+	}
+	return out
 }
 
 // logFailure 做限速：每 30 秒最多一条，带累计值。
@@ -230,18 +307,19 @@ func (r *Router) logFailure(name string, err error) {
 	r.log.Warn("导出失败（限速日志）", "exporter", name, "err", err, "pending", pending)
 }
 
-// Shutdown 停止接收，冲刷在途批次，最多等 grace。
+// Shutdown 停止接收，逐路冲刷，最多等 grace。
 func (r *Router) Shutdown() {
 	r.closing.Store(true)
 	deadline := time.Now().Add(r.grace)
 
-	// 等队列排空（worker 会持续消费）。超时则直接停。
-	for len(r.queue) > 0 && time.Now().Before(deadline) {
+	for r.Depth() > 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	left := len(r.queue)
+	left := r.Depth()
 
-	close(r.stop)
+	for _, l := range r.lanes {
+		close(l.stop)
+	}
 	r.wg.Wait()
 
 	if left > 0 {
@@ -250,4 +328,16 @@ func (r *Router) Shutdown() {
 	} else {
 		r.log.Info("队列已冲刷完毕")
 	}
+	for _, l := range r.lanes {
+		if l.spool != nil {
+			l.spool.stop()
+		}
+	}
+}
+
+// NewID 生成一个短、按时间有序、足够唯一的批次 id。
+func NewID() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return time.Now().UTC().Format("20060102T150405") + "-" + hex.EncodeToString(b[:])
 }

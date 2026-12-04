@@ -24,7 +24,7 @@ services:
     # 根文件系统只读，只有这个卷可写：settings.json / audit.jsonl 落在这里。
     # 卷里是明文密钥，备份/打包必须排除。
     volumes:
-      - ../data:/data
+      - /data/shuttle/data:/data
     read_only: true
     tmpfs:
       - /tmp

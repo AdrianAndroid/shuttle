@@ -148,7 +148,9 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		"samples":    samples,
 		"counters":   s.counters.Snapshot(),
 		"downstream": s.router.Downstreams(),
-		"exporters":  s.router.ExporterStats(),
+		"exporters":     s.router.ExporterStats(),
+		"spool":         s.router.SpoolStats(),
+		"depth_by_lane": s.router.DepthByLane(),
 		"version":    s.version,
 		"uptime":     time.Since(startedAt).Truncate(time.Second).String(),
 	}

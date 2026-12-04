@@ -72,6 +72,12 @@ func New(
 		Log:      log,
 	}
 	ingestMux.Handle("POST /v1/traces", ingestHandler)
+	ingestMux.Handle("POST /ingest/", &ingest.Generic{
+		Router:   router,
+		Counters: counters,
+		MaxBody:  cfg.MaxBodyBytes,
+		Log:      log,
+	})
 	ingestMux.HandleFunc("GET /health", s.handleHealth)
 	ingestMux.HandleFunc("/", notFound)
 
@@ -83,6 +89,12 @@ func New(
 		_, _ = w.Write([]byte(counters.Text()))
 	})
 
+	// 采集口的鉴权默认关闭；开了之后只校验「配了 token 的来源」。
+	var ingestHandlerAll http.Handler = ingestMux
+	if cfg.AuthEnforced {
+		ingestHandlerAll = sourceAuth(cfg.AuthSources, ingestMux)
+	}
+
 	var uiHandler http.Handler = uiMux
 	if cfg.UIToken != "" {
 		uiHandler = bearerAuth(cfg.UIToken, uiMux)
@@ -90,7 +102,7 @@ func New(
 
 	s.ingestSrv = &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           ingestMux,
+		Handler:           ingestHandlerAll,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	s.uiSrv = &http.Server{
@@ -114,6 +126,36 @@ func bearerAuth(token string, next http.Handler) http.Handler {
 		}
 		auth := r.Header.Get("Authorization")
 		if !strings.HasPrefix(auth, "Bearer ") || strings.TrimPrefix(auth, "Bearer ") != token {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="shuttle"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// sourceAuth 按来源校验 token。
+//
+// 语义（017）：未列出的来源放行；列出的但 token 为空放行；
+// 只有「列出来且填了 token」的来源才要求 Bearer / X-Shuttle-Token。
+// 默认不启用，方便内网自用。
+func sourceAuth(sources map[string]string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		src := ingest.SourceOf(r, "new-api")
+		want, listed := sources[src]
+		if !listed || want == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		got := r.Header.Get("X-Shuttle-Token")
+		if got == "" {
+			got = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		}
+		if got != want {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="shuttle"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return

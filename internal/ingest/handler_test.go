@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"log/slog"
 	"net/http"
@@ -17,11 +18,23 @@ import (
 	"github.com/adrianandroid/lattice/shuttle/internal/route"
 )
 
+type noopExporter struct{}
+
+func (noopExporter) Name() string { return "noop" }
+
+func (noopExporter) Export(context.Context, *route.Job) error { return nil }
+
 func newHandler(t *testing.T, queueSize, workers int) (*Handler, *metrics.Counters) {
 	t.Helper()
 	c := &metrics.Counters{}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	r := route.New(queueSize, workers, nil, c, time.Second, time.Second, log)
+	r := route.New([]route.Exporter{noopExporter{}}, c, route.Options{
+		QueueSize: queueSize,
+		Workers:   func(string) int { return workers },
+		Timeout:   time.Second,
+		Grace:     time.Second,
+		Log:       log,
+	})
 	return &Handler{Router: r, Counters: c, MaxBody: 1 << 20, Log: log}, c
 }
 

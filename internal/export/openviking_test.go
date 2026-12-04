@@ -52,7 +52,7 @@ func TestOpenVikingWritesPerSpan(t *testing.T) {
 	defer srv.Close()
 
 	o := NewOpenViking(srv.URL, "key-123", "viking://resources/lattice/traces", "vectors_only", false, 2*time.Second)
-	err := o.Export(context.Background(), route.Job{
+	err := o.Export(context.Background(), &route.Job{
 		Body:        []byte(otlpJSON),
 		ContentType: "application/json",
 		ReceivedAt:  time.Now(),
@@ -89,7 +89,7 @@ func TestOpenVikingBusinessErrorFails(t *testing.T) {
 	defer srv.Close()
 
 	o := NewOpenViking(srv.URL, "k", "viking://resources/x", "vectors_only", false, time.Second)
-	err := o.Export(context.Background(), route.Job{Body: []byte(otlpJSON), ContentType: "application/json"})
+	err := o.Export(context.Background(), &route.Job{Body: []byte(otlpJSON), ContentType: "application/json"})
 	if err == nil || !strings.Contains(err.Error(), "PERMISSION_DENIED") {
 		t.Fatalf("期望业务错误被识别，实际: %v", err)
 	}
@@ -111,7 +111,7 @@ func TestOpenVikingSkipsEmbeddingSpans(t *testing.T) {
 	  "attributes":[{"key":"gen_ai.request.model","value":{"stringValue":"doubao-embedding-vision-251215"}}]}]}]}]}`
 
 	o := NewOpenViking(srv.URL, "k", "viking://resources/x", "vectors_only", false, time.Second)
-	err := o.Export(context.Background(), route.Job{Body: []byte(body), ContentType: "application/json"})
+	err := o.Export(context.Background(), &route.Job{Body: []byte(body), ContentType: "application/json"})
 	if err != nil && err != route.ErrSkip {
 		t.Fatalf("Export 失败: %v", err)
 	}
@@ -158,7 +158,7 @@ func TestOpenVikingAppendedRuleAndStats(t *testing.T) {
 
 	o := NewOpenViking("", "", "", "", false, time.Second)
 	o.Store = store
-	if err := o.Export(context.Background(), route.Job{Body: []byte(body), ContentType: "application/json"}); err != nil {
+	if err := o.Export(context.Background(), &route.Job{Body: []byte(body), ContentType: "application/json"}); err != nil {
 		t.Fatalf("Export: %v", err)
 	}
 	if hits != 1 {

@@ -6,7 +6,9 @@ package config
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -32,9 +34,27 @@ type Config struct {
 	OpenVikingWait   bool
 
 	UpstreamTimeout time.Duration
-	QueueSize       int
-	Workers         int
-	ShutdownGrace   time.Duration
+	// QueueSize 是每一条下游泳道的队列深度（017 起按下游拆队列）。
+	QueueSize int
+	// Workers 是缺省并发；WorkersBySink 按下游名覆盖。
+	Workers       int
+	WorkersBySink map[string]int
+	ShutdownGrace time.Duration
+
+	// 队满落盘：把队列装不下的批次写进 SpoolDir，后台补投。
+	SpoolOnFull   bool
+	SpoolDir      string
+	SpoolMaxBytes int64
+	SpoolTTL      time.Duration
+
+	// 全量存档：每条进来的数据原样落一份，永久保留。
+	ArchiveEnabled  bool
+	ArchiveDir      string
+	ArchiveMaxBytes int64
+
+	// 入口鉴权。默认关闭；填了 token 的来源才校验。
+	AuthEnforced bool
+	AuthSources  map[string]string
 
 	// MaxBodyBytes 限制单个 OTLP 请求体，防止一个超大 body 吃满内存。
 	MaxBodyBytes int64
@@ -74,12 +94,37 @@ func Load() (Config, error) {
 	if c.ShutdownGrace, err = getdur("LATTICE_SHUTDOWN_GRACE", 5*time.Second); err != nil {
 		return c, err
 	}
-	if c.QueueSize, err = getint("LATTICE_QUEUE_SIZE", 2048); err != nil {
+	if c.QueueSize, err = getint("LATTICE_QUEUE_SIZE", 32768); err != nil {
 		return c, err
 	}
 	if c.Workers, err = getint("LATTICE_WORKERS", 2); err != nil {
 		return c, err
 	}
+	if c.WorkersBySink, err = loadWorkers(c.Workers); err != nil {
+		return c, err
+	}
+	if c.SpoolOnFull, err = getbool("LATTICE_SPOOL_ON_FULL", true); err != nil {
+		return c, err
+	}
+	c.SpoolDir = getenv("LATTICE_SPOOL_DIR", filepath.Join(c.DataDir, "spool"))
+	if c.SpoolMaxBytes, err = getint64("LATTICE_SPOOL_MAX_BYTES", 2<<30); err != nil {
+		return c, err
+	}
+	if c.SpoolTTL, err = getdur("LATTICE_SPOOL_TTL", 168*time.Hour); err != nil {
+		return c, err
+	}
+	if c.ArchiveEnabled, err = getbool("LATTICE_ARCHIVE_ENABLED", true); err != nil {
+		return c, err
+	}
+	c.ArchiveDir = getenv("LATTICE_ARCHIVE_DIR", filepath.Join(c.DataDir, "archive"))
+	if c.ArchiveMaxBytes, err = getint64("LATTICE_ARCHIVE_MAX_BYTES", 200<<30); err != nil {
+		return c, err
+	}
+	if c.AuthEnforced, err = getbool("LATTICE_AUTH_ENFORCED", false); err != nil {
+		return c, err
+	}
+	c.AuthSources = parseSources(os.Getenv("LATTICE_AUTH_SOURCES"))
+
 	maxBody, err := getint64("LATTICE_MAX_BODY_BYTES", 16<<20)
 	if err != nil {
 		return c, err
@@ -98,6 +143,15 @@ func Load() (Config, error) {
 	if c.UpstreamTimeout <= 0 {
 		return c, fmt.Errorf("LATTICE_UPSTREAM_TIMEOUT 必须为正数")
 	}
+	if c.SpoolMaxBytes <= 0 {
+		return c, fmt.Errorf("LATTICE_SPOOL_MAX_BYTES 必须为正数")
+	}
+	if c.SpoolTTL <= 0 {
+		return c, fmt.Errorf("LATTICE_SPOOL_TTL 必须为正数")
+	}
+	if c.ArchiveMaxBytes <= 0 {
+		return c, fmt.Errorf("LATTICE_ARCHIVE_MAX_BYTES 必须为正数")
+	}
 	if (c.LangfusePublicKey == "") != (c.LangfuseSecretKey == "") {
 		return c, fmt.Errorf("LANGFUSE_PUBLIC_KEY 与 LANGFUSE_SECRET_KEY 必须同时设置或同时留空")
 	}
@@ -113,6 +167,14 @@ func Load() (Config, error) {
 	return c, nil
 }
 
+// WorkersFor 返回某一路的并发数：优先按名覆盖，否则用缺省值。
+func (c Config) WorkersFor(lane string) int {
+	if n, ok := c.WorkersBySink[lane]; ok && n > 0 {
+		return n
+	}
+	return c.Workers
+}
+
 // OpenVikingEnabled 表示是否注册 OpenViking 导出路。
 func (c Config) OpenVikingEnabled() bool {
 	return c.OpenVikingURL != "" && c.OpenVikingKey != ""
@@ -121,6 +183,48 @@ func (c Config) OpenVikingEnabled() bool {
 // LangfuseEnabled 表示是否注册 Langfuse 导出路。
 func (c Config) LangfuseEnabled() bool {
 	return c.LangfuseURL != "" && c.LangfusePublicKey != "" && c.LangfuseSecretKey != ""
+}
+
+// loadWorkers 解析每路并发。形如 LATTICE_WORKERS_LANGFUSE=8。
+func loadWorkers(def int) (map[string]int, error) {
+	out := map[string]int{
+		"langfuse":   def,
+		"openviking": def,
+		"archive":    def,
+	}
+	for lane := range out {
+		key := "LATTICE_WORKERS_" + strings.ToUpper(strings.ReplaceAll(lane, "-", "_"))
+		n, err := getint(key, out[lane])
+		if err != nil {
+			return nil, err
+		}
+		if n <= 0 {
+			return nil, fmt.Errorf("%s 必须为正数", key)
+		}
+		out[lane] = n
+	}
+	return out, nil
+}
+
+// parseSources 解析 "src=tok,src2=tok2"。空 token 表示该来源不校验。
+func parseSources(raw string) map[string]string {
+	out := map[string]string{}
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		name, tok, ok := strings.Cut(part, "=")
+		if !ok {
+			name, tok = part, ""
+		}
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		out[name] = strings.TrimSpace(tok)
+	}
+	return out
 }
 
 func getenv(k, def string) string {

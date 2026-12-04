@@ -67,7 +67,7 @@ func (l *Langfuse) Detail() map[string]any {
 func (l *Langfuse) Name() string { return "langfuse" }
 
 // Export 把一批原始字节投递出去。
-func (l *Langfuse) Export(ctx context.Context, j route.Job) error {
+func (l *Langfuse) Export(ctx context.Context, j *route.Job) error {
 	url, pk, sk := l.current()
 	if url == "" || pk == "" || sk == "" {
 		return route.ErrSkip

@@ -90,3 +90,39 @@ go test ./...
 线上出问题先看 **[docs/troubleshooting.md](docs/troubleshooting.md)**，里面是 30 秒健康巡检、症状→方向对照表、排查决策树，以及 2026-12-02 那次 **OpenViking 自激回路（embedding 回环）** 的完整复盘：怎么在 30 秒内判定、根因、已实施的修复与实测验证、以及还没堵上的失效边界。
 
 标签页图标为 `internal/dashboard/web/favicon.svg`（深色圆角底 + 蓝色梭形 + 引线），由 `embed web` 直接服务，改图标只需替换该文件。
+
+## 017 · 万能中转
+
+从「单一入口 + 全下游共享一条队列」改成「按下游拆泳道」：
+
+```
+/v1/traces ─┐
+/ingest/*  ─┼─► 入队 ─┬─► [langfuse  q32768 ×8]  ─► Langfuse
+            │         ├─► [openviking q32768 ×2] ─► OpenViking
+            │         ├─► [archive    q32768 ×2]  ─► /data/archive/YYYY/MM/DD/*.json.gz
+            │         └─ 某路满了 → spool/<lane>/*.job → 60s 后补投
+```
+
+- **一路慢不拖累其它路**：每条下游独立队列、独立并发、独立健康状态。
+- **队满不直接丢**：写 spool 目录，后台补投，成功即删；单路上限 `2G / 7 天`。
+- **全量存档**：每条进站数据原样 gzip 落 `/data/archive`，永久保留，可用于回放。
+- **通用入口**：`POST /ingest/{source}` 收任意 JSON，kind 记为 `json.<source>`。
+- **鉴权默认关**：`LATTICE_AUTH_ENFORCED=true` 后，只有「列出来且填了 token」的来源才校验。
+
+### 新增环境变量
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `LATTICE_QUEUE_SIZE` | `32768` | 每路队列深度 |
+| `LATTICE_WORKERS_LANGFUSE` | `8` | Langfuse 并发 |
+| `LATTICE_WORKERS_OPENVIKING` | `2` | OpenViking 并发 |
+| `LATTICE_WORKERS_ARCHIVE` | `2` | 存档并发 |
+| `LATTICE_SPOOL_ON_FULL` | `true` | 队满落盘 |
+| `LATTICE_SPOOL_DIR` | `<data>/spool` | 落盘目录 |
+| `LATTICE_SPOOL_MAX_BYTES` | `2GiB` | 单路上限 |
+| `LATTICE_SPOOL_TTL` | `168h` | 落盘保留时长 |
+| `LATTICE_ARCHIVE_ENABLED` | `true` | 全量存档开关 |
+| `LATTICE_ARCHIVE_DIR` | `<data>/archive` | 存档目录 |
+| `LATTICE_ARCHIVE_MAX_BYTES` | `200GiB` | 只告警，不删 |
+| `LATTICE_AUTH_ENFORCED` | `false` | 入口鉴权开关 |
+| `LATTICE_AUTH_SOURCES` | 空 | `src=tok,src2=tok2`，空 token 不校验 |
