@@ -260,7 +260,26 @@ func topModels(m map[string]int64, n int) []map[string]any {
 	return out
 }
 
+// write 对可重试冲突（409 path_busy / 429 / 5xx）做有限退避重试。
+// OpenViking 对同一 uri 有写锁，两路并发写同一资源必然 409，这是常态不是故障。
 func (o *OpenViking) write(ctx context.Context, cfg ovConfig, sp spanInfo) error {
+	backoff := []time.Duration{200 * time.Millisecond, 700 * time.Millisecond, 1500 * time.Millisecond}
+	var err error
+	for attempt := 0; ; attempt++ {
+		var retryable bool
+		err, retryable = o.writeOnce(ctx, cfg, sp)
+		if err == nil || !retryable || attempt >= len(backoff) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(backoff[attempt]):
+		}
+	}
+}
+
+func (o *OpenViking) writeOnce(ctx context.Context, cfg ovConfig, sp spanInfo) (error, bool) {
 	body, err := json.Marshal(map[string]any{
 		"uri":             cfg.prefix + "/" + resourcePath(sp),
 		"content":         renderMarkdown(sp),
@@ -271,26 +290,27 @@ func (o *OpenViking) write(ctx context.Context, cfg ovConfig, sp spanInfo) error
 		"tag_mode":        "replace",
 	})
 	if err != nil {
-		return fmt.Errorf("构造写入体失败: %w", err)
+		return fmt.Errorf("构造写入体失败: %w", err), false
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		cfg.url+"/api/v1/content/write", bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("构造请求失败: %w", err)
+		return fmt.Errorf("构造请求失败: %w", err), false
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+cfg.key)
 
 	resp, err := o.Client.Do(httpReq)
 	if err != nil {
-		return fmt.Errorf("请求 OpenViking 失败: %w", err)
+		return fmt.Errorf("请求 OpenViking 失败: %w", err), false
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("OpenViking 返回 %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		retryable := resp.StatusCode == 409 || resp.StatusCode == 429 || resp.StatusCode >= 500
+		return fmt.Errorf("OpenViking 返回 %d: %s", resp.StatusCode, strings.TrimSpace(string(raw))), retryable
 	}
 	o.noteWrite()
 	// 业务错误也是 200 包一层 status=error。
@@ -302,9 +322,9 @@ func (o *OpenViking) write(ctx context.Context, cfg ovConfig, sp spanInfo) error
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &ack); err == nil && ack.Status == "error" && ack.Error != nil {
-		return fmt.Errorf("OpenViking 业务失败 %s: %s", ack.Error.Code, ack.Error.Message)
+		return fmt.Errorf("OpenViking 业务失败 %s: %s", ack.Error.Code, ack.Error.Message), ack.Error.Code == "CONFLICT"
 	}
-	return nil
+	return nil, false
 }
 
 // resourcePath 决定一份 span 落在哪个层级：按天分目录，文件名带 trace/span id。
