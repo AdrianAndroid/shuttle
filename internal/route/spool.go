@@ -19,6 +19,7 @@ import (
 type SpoolStat struct {
 	Files int   `json:"files"`
 	Bytes int64 `json:"bytes"`
+	Dead  int   `json:"dead"`
 }
 
 // spoolQueue 把队列装不下的批次写到磁盘，后台补投。
@@ -41,6 +42,8 @@ type spoolQueue struct {
 	files  int
 	bytes  int64
 	lastAt time.Time
+	dead   int
+	fails  map[string]int
 }
 
 func newSpoolQueue(dir, lane string, maxBytes int64, ttl time.Duration, log *slog.Logger) *spoolQueue {
@@ -52,6 +55,7 @@ func newSpoolQueue(dir, lane string, maxBytes int64, ttl time.Duration, log *slo
 		log:      log,
 		ch:       make(chan *Job, 4096),
 		stopCh:   make(chan struct{}),
+		fails:    make(map[string]int),
 	}
 	if err := os.MkdirAll(q.dir, 0o755); err != nil {
 		log.Warn("创建 spool 目录失败，本路退化为直接丢弃", "lane", lane, "err", err)
@@ -62,14 +66,16 @@ func newSpoolQueue(dir, lane string, maxBytes int64, ttl time.Duration, log *slo
 }
 
 // save 非阻塞排队写盘。写不进去说明连磁盘都跟不上，只能丢。
-func (q *spoolQueue) save(j *Job) {
+func (q *spoolQueue) save(j *Job) bool {
 	if q == nil {
-		return
+		return false
 	}
 	select {
 	case q.ch <- j:
+		return true
 	default:
 		q.log.Warn("spool 缓冲已满，丢弃", "lane", q.lane)
+		return false
 	}
 }
 
@@ -185,27 +191,53 @@ func (q *spoolQueue) drain(r *Router, l *lane) {
 		}
 	}
 	sort.Strings(names)
+
+	sent := 0
+	poisons := 0
 	for _, name := range names {
-		j, err := q.read(filepath.Join(q.dir, name))
+		if sent >= maxDrainPerRound {
+			q.log.Info("spool 本轮补投达到上限，剩余留待下轮", "lane", q.lane, "sent", sent)
+			break
+		}
+		if poisons >= maxPoisonPerRound {
+			q.log.Warn("单轮毒丸过多，疑似下游配置问题，本轮停止", "lane", q.lane, "poisons", poisons)
+			break
+		}
+		path := filepath.Join(q.dir, name)
+		j, err := q.read(path)
 		if err != nil {
 			q.log.Warn("spool 文件损坏，删除", "file", name, "err", err)
-			os.Remove(filepath.Join(q.dir, name))
+			os.Remove(path)
+			delete(q.fails, name)
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), l.timeout)
 		err = l.exporter.Export(ctx, j)
 		cancel()
-		if err != nil {
-			// 资源忙（409 CONFLICT）是并发写同一 URI 造成的瞬时冲突，
-			// 跳过本文件继续补投后续项，下一轮再重试，避免一个热点把整条队列堵住。
-			if isBusy(err) {
-				q.log.Warn("spool 补投遇资源忙，跳过待下轮", "lane", q.lane, "file", name, "err", err)
-				continue
-			}
-			q.log.Warn("spool 补投失败，保留待下次", "lane", q.lane, "file", name, "err", err)
-			return
+
+		if err == nil {
+			os.Remove(path)
+			delete(q.fails, name)
+			sent++
+			continue
 		}
-		os.Remove(filepath.Join(q.dir, name))
+		if isBusy(err) {
+			delete(q.fails, name)
+			q.log.Warn("spool 补投遇资源忙，跳过待下轮", "lane", q.lane, "file", name, "err", err)
+			continue
+		}
+		if !isPoison(err) {
+			q.log.Warn("spool 补投失败，保留待下次", "lane", q.lane, "file", name, "err", err)
+			break
+		}
+		poisons++
+		q.fails[name]++
+		if q.fails[name] >= maxPoisonFails {
+			q.quarantine(name, err)
+			delete(q.fails, name)
+			continue
+		}
+		q.log.Warn("spool 补投遇单条错误，累计失败", "lane", q.lane, "file", name, "fails", q.fails[name], "err", err)
 	}
 	q.refresh()
 }
@@ -280,6 +312,7 @@ func (q *spoolQueue) prune() {
 		os.Remove(filepath.Join(q.dir, it.name))
 		total -= it.size
 	}
+	q.pruneDead()
 	q.refresh()
 }
 
@@ -301,13 +334,84 @@ func (q *spoolQueue) refresh() {
 		files++
 		bytes += info.Size()
 	}
+	var dead int
+	if de, err := os.ReadDir(filepath.Join(q.dir, "dead")); err == nil {
+		for _, e := range de {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".job") {
+				dead++
+			}
+		}
+	}
 	q.mu.Lock()
-	q.files, q.bytes = files, bytes
+	q.files, q.bytes, q.dead = files, bytes, dead
 	q.mu.Unlock()
 }
 
 func (q *spoolQueue) stat() SpoolStat {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return SpoolStat{Files: q.files, Bytes: q.bytes}
+	return SpoolStat{Files: q.files, Bytes: q.bytes, Dead: q.dead}
+}
+
+// 补投策略：单轮上限、毒丸阈值、单轮毒丸上限。
+const (
+	maxDrainPerRound  = 50
+	maxPoisonFails    = 5
+	maxPoisonPerRound = 10
+)
+
+// isPoison 判断错误是否属于「这一份数据本身有问题」，重试也不会好。
+// 只认明确的单文件错误；401/403、5xx、网络错误、409 都不算，
+// 否则下游整体宕机时会把整堆积压误判成坏数据。
+func isPoison(err error) bool {
+	s := err.Error()
+	for _, code := range []string{"返回 400", "返回 404", "返回 413", "返回 415", "返回 422"} {
+		if strings.Contains(s, code) {
+			return true
+		}
+	}
+	return strings.Contains(s, "解码") || strings.Contains(s, "构造写入体失败") || strings.Contains(s, "构造请求失败")
+}
+
+// quarantine 把确认有问题的文件移入 dead/，不阻塞后续补投。
+func (q *spoolQueue) quarantine(name string, err error) {
+	deadDir := filepath.Join(q.dir, "dead")
+	if mkErr := os.MkdirAll(deadDir, 0o755); mkErr != nil {
+		q.log.Warn("毒丸隔离目录创建失败，删除该文件", "lane", q.lane, "file", name, "err", mkErr)
+		os.Remove(filepath.Join(q.dir, name))
+		return
+	}
+	if mvErr := os.Rename(filepath.Join(q.dir, name), filepath.Join(deadDir, name)); mvErr != nil {
+		q.log.Warn("毒丸移入 dead 失败，删除该文件", "lane", q.lane, "file", name, "err", mvErr)
+		os.Remove(filepath.Join(q.dir, name))
+		return
+	}
+	q.mu.Lock()
+	q.dead++
+	q.mu.Unlock()
+	q.log.Warn("毒丸已隔离", "lane", q.lane, "file", name, "err", err, "threshold", maxPoisonFails)
+}
+
+// pruneDead 清理隔离目录里超过 ttl 的文件，避免无限增长。
+func (q *spoolQueue) pruneDead() {
+	if q.ttl <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(filepath.Join(q.dir, "dead"))
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if now.Sub(info.ModTime()) > q.ttl {
+			os.Remove(filepath.Join(q.dir, "dead", e.Name()))
+		}
+	}
 }

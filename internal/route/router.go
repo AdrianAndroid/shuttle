@@ -65,12 +65,12 @@ type lane struct {
 
 // ExporterStat 是单路下游的累计结果，面板按名字展示。
 type ExporterStat struct {
-	Name   string         `json:"name"`
-	OK     int64          `json:"ok"`
-	Failed int64          `json:"failed"`
-	Dropped int64         `json:"dropped"`
-	Depth  int            `json:"depth"`
-	Detail map[string]any `json:"detail,omitempty"`
+	Name    string         `json:"name"`
+	OK      int64          `json:"ok"`
+	Failed  int64          `json:"failed"`
+	Dropped int64          `json:"dropped"`
+	Depth   int            `json:"depth"`
+	Detail  map[string]any `json:"detail,omitempty"`
 }
 
 // detailer 是可选接口：导出器可额外暴露本路统计（排除计数、生效地址等）。
@@ -171,10 +171,11 @@ func (r *Router) Enqueue(j *Job) bool {
 		case l.q <- j:
 			any = true
 		default:
-			l.dropped.Add(1)
-			r.counters.Dropped.Add(1)
-			if l.spool != nil {
-				l.spool.save(j)
+			if l.spool != nil && l.spool.save(j) {
+				// 已落盘，数据未丢，不计 dropped
+			} else {
+				l.dropped.Add(1)
+				r.counters.Dropped.Add(1)
 			}
 		}
 	}
@@ -229,7 +230,10 @@ func (r *Router) deliver(l *lane, j *Job) {
 		l.tracker.Failure()
 		if l.spool != nil {
 			// 下游抖动先落盘，不把失败算成终局；补投会再记结果。
-			l.spool.save(j)
+			if !l.spool.save(j) {
+				l.dropped.Add(1)
+				r.counters.Dropped.Add(1)
+			}
 		}
 		r.logFailure(l.name, err)
 		return
