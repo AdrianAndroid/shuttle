@@ -25,6 +25,9 @@ type Config struct {
 	LangfuseURL       string
 	LangfusePublicKey string
 	LangfuseSecretKey string
+	// LangfuseRoutes 按来源覆盖 Langfuse 项目凭证，键为小写来源名。
+	// 未命中的来源回落到上面的全局配置。
+	LangfuseRoutes map[string]LangfuseRoute
 
 	// OpenVikingURL 为空则该路不注册。写入用 Bearer key，root key 不行。
 	OpenVikingURL    string
@@ -82,6 +85,7 @@ func Load() (Config, error) {
 		LangfuseURL:       os.Getenv("LANGFUSE_OTLP_URL"),
 		LangfusePublicKey: os.Getenv("LANGFUSE_PUBLIC_KEY"),
 		LangfuseSecretKey: os.Getenv("LANGFUSE_SECRET_KEY"),
+		LangfuseRoutes:    parseLangfuseRoutes(os.Getenv("LANGFUSE_ROUTES")),
 		OpenVikingURL:     os.Getenv("OPENVIKING_URL"),
 		OpenVikingKey:     os.Getenv("OPENVIKING_API_KEY"),
 		OpenVikingPrefix:  getenv("OPENVIKING_URI_PREFIX", "viking://resources/lattice/traces"),
@@ -316,4 +320,44 @@ func getbool(k string, def bool) (bool, error) {
 		return def, fmt.Errorf("%s=%q 不是合法布尔值：%w", k, v, err)
 	}
 	return b, nil
+}
+
+// LangfuseRoute 是某个来源专用的 Langfuse 项目凭证。
+type LangfuseRoute struct {
+	URL       string
+	PublicKey string
+	SecretKey string
+}
+
+// parseLangfuseRoutes 解析 LANGFUSE_ROUTES。
+//
+// 形如 doubao=pk-lf-a:sk-lf-a;workbuddy=pk-lf-b:sk-lf-b
+// 分号分隔来源，等号分隔来源与凭证，竖线可给该来源单独指定端点：
+//
+//	doubao=pk-lf-a:sk-lf-a|https://host/api/public/otel/v1/traces
+func parseLangfuseRoutes(raw string) map[string]LangfuseRoute {
+	out := map[string]LangfuseRoute{}
+	for _, item := range strings.Split(raw, ";") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		name, cred, ok := strings.Cut(item, "=")
+		if !ok {
+			continue
+		}
+		name = strings.ToLower(strings.TrimSpace(name))
+		cred = strings.TrimSpace(cred)
+		var url string
+		if u, rest, found := strings.Cut(cred, "|"); found {
+			url = strings.TrimSpace(u)
+			cred = strings.TrimSpace(rest)
+		}
+		pk, sk, ok := strings.Cut(cred, ":")
+		if !ok || name == "" {
+			continue
+		}
+		out[name] = LangfuseRoute{URL: url, PublicKey: strings.TrimSpace(pk), SecretKey: strings.TrimSpace(sk)}
+	}
+	return out
 }

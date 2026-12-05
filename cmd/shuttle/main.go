@@ -87,6 +87,13 @@ func run() error {
 	// 两路导出器恒定注册：是否投递由配置快照决定（未启用直接 ErrSkip）。
 	// 这样面板填上地址就能立刻生效，不用重启容器。
 	lf := export.NewLangfuse("", "", "", cfg.TimeoutFor("langfuse"))
+	if len(cfg.LangfuseRoutes) > 0 {
+		routes := make(map[string]export.LangfuseCred, len(cfg.LangfuseRoutes))
+		for k, v := range cfg.LangfuseRoutes {
+			routes[k] = export.LangfuseCred{URL: v.URL, PublicKey: v.PublicKey, SecretKey: v.SecretKey}
+		}
+		lf.SetRoutes(routes)
+	}
 	lf.Store = store
 	ov := export.NewOpenViking("", "", "", "", false, cfg.TimeoutFor("openviking"))
 	ov.Store = store
