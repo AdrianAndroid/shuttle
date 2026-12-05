@@ -33,9 +33,9 @@ type spoolQueue struct {
 	ttl      time.Duration
 	log      *slog.Logger
 
-	ch   chan *Job
+	ch     chan *Job
 	stopCh chan struct{}
-	wg   sync.WaitGroup
+	wg     sync.WaitGroup
 
 	mu     sync.Mutex
 	files  int
@@ -166,6 +166,12 @@ type jobHeader struct {
 	Bytes       int       `json:"bytes"`
 }
 
+// isBusy 判断错误是否为「资源正被写入」的瞬时冲突，可安全重试。
+func isBusy(err error) bool {
+	s := err.Error()
+	return strings.Contains(s, "CONFLICT") || strings.Contains(s, "path_busy")
+}
+
 // drain 按时间顺序补投。一条失败就停，避免下游还挂着时把 spool 读空。
 func (q *spoolQueue) drain(r *Router, l *lane) {
 	entries, err := os.ReadDir(q.dir)
@@ -186,10 +192,16 @@ func (q *spoolQueue) drain(r *Router, l *lane) {
 			os.Remove(filepath.Join(q.dir, name))
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), r.timeout)
+		ctx, cancel := context.WithTimeout(context.Background(), l.timeout)
 		err = l.exporter.Export(ctx, j)
 		cancel()
 		if err != nil {
+			// 资源忙（409 CONFLICT）是并发写同一 URI 造成的瞬时冲突，
+			// 跳过本文件继续补投后续项，下一轮再重试，避免一个热点把整条队列堵住。
+			if isBusy(err) {
+				q.log.Warn("spool 补投遇资源忙，跳过待下轮", "lane", q.lane, "file", name, "err", err)
+				continue
+			}
 			q.log.Warn("spool 补投失败，保留待下次", "lane", q.lane, "file", name, "err", err)
 			return
 		}

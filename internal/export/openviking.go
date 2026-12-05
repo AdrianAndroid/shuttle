@@ -223,15 +223,15 @@ func (o *OpenViking) Detail() map[string]any {
 
 	cfg := o.current()
 	return map[string]any{
-		"enabled":           cfg.url != "" && cfg.key != "",
-		"url":               cfg.url,
-		"prefix":            cfg.prefix,
-		"mode":              cfg.mode,
-		"excluded_total":    o.excluded.Load(),
-		"writes_total":      o.writes.Load(),
-		"writes_last_60s":   recent,
-		"excluded_models":   ex,
-		"suspect_models":    sus,
+		"enabled":         cfg.url != "" && cfg.key != "",
+		"url":             cfg.url,
+		"prefix":          cfg.prefix,
+		"mode":            cfg.mode,
+		"excluded_total":  o.excluded.Load(),
+		"writes_total":    o.writes.Load(),
+		"writes_last_60s": recent,
+		"excluded_models": ex,
+		"suspect_models":  sus,
 	}
 }
 
@@ -373,6 +373,41 @@ func decodeSpans(j route.Job) ([]spanInfo, error) {
 	return decodeProto(j.Body)
 }
 
+// flexString 兼容 OTLP JSON 里既可能是数字也可能是字符串的枚举字段
+// （status.code 在 OTLP JSON 中是数字 0/1/2，部分上游会写成字符串）。
+type flexString string
+
+func (f *flexString) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 || string(b) == "null" {
+		*f = ""
+		return nil
+	}
+	if b[0] == '"' {
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+		*f = flexString(s)
+		return nil
+	}
+	*f = flexString(string(b))
+	return nil
+}
+
+// statusText 把 OTLP 枚举值转成人可读的状态名。
+func statusText(v flexString) string {
+	switch string(v) {
+	case "0":
+		return "STATUS_CODE_UNSET"
+	case "1":
+		return "STATUS_CODE_OK"
+	case "2":
+		return "STATUS_CODE_ERROR"
+	}
+	return string(v)
+}
+
 type jsonOTLP struct {
 	ResourceSpans []struct {
 		Resource struct {
@@ -387,8 +422,8 @@ type jsonOTLP struct {
 				EndTimeUnixNano   string     `json:"endTimeUnixNano"`
 				Attributes        []jsonAttr `json:"attributes"`
 				Status            struct {
-					Code    string `json:"code"`
-					Message string `json:"message"`
+					Code    flexString `json:"code"`
+					Message string     `json:"message"`
 				} `json:"status"`
 			} `json:"spans"`
 		} `json:"scopeSpans"`
@@ -427,7 +462,7 @@ func decodeJSON(body []byte) ([]spanInfo, error) {
 					Start:      unixNano(sp.StartTimeUnixNano),
 					End:        unixNano(sp.EndTimeUnixNano),
 					Attrs:      attrs,
-					StatusCode: sp.Status.Code,
+					StatusCode: statusText(sp.Status.Code),
 					StatusMsg:  sp.Status.Message,
 				})
 			}
