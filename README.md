@@ -129,8 +129,8 @@ go test ./...
 
 ## 对外访问
 
-面板是自带的（），部署镜像即有，不需要另建静态站。
-公网暴露 = 内网穿透 + 反向代理 + Basic Auth，、 必须免认证。
+面板是自带的（`//go:embed web`），部署镜像即有，不需要另建静态站。
+公网暴露 = 内网穿透 + 反向代理 + Basic Auth，`/v1/`、`/ingest/` 必须免认证。
 
 完整拓扑、nginx 配置、环境变量清单、Langfuse 项目路由（面板热配置）与故障排查见
 [docs/panel-and-deploy.md](docs/panel-and-deploy.md)。
