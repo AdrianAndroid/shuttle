@@ -52,6 +52,25 @@ type Langfuse struct {
 	URL       string
 	PublicKey string
 	SecretKey string
+	// Routes 按来源分项目，ModelRoutes 按模型名分项目，后者优先。
+	Routes      []LangfuseRoute
+	ModelRoutes []LangfuseModelRoute
+}
+
+// LangfuseRoute 是一条「来源 -> 独立项目」的规则。
+type LangfuseRoute struct {
+	Source    string
+	URL       string
+	PublicKey string
+	SecretKey string
+}
+
+// LangfuseModelRoute 是一条「模型名子串 -> 独立项目」的规则。
+type LangfuseModelRoute struct {
+	Match     string
+	URL       string
+	PublicKey string
+	SecretKey string
 }
 
 // Snapshot 是一次原子读到的全部运行期策略。
@@ -83,10 +102,12 @@ type fileOpenViking struct {
 }
 
 type fileLangfuse struct {
-	URL       *string `json:"url,omitempty"`
-	PublicKey *string `json:"public_key,omitempty"`
-	SecretKey *string `json:"secret_key,omitempty"`
-	UpdateAt  string  `json:"updated_at,omitempty"`
+	URL         *string `json:"url,omitempty"`
+	PublicKey   *string `json:"public_key,omitempty"`
+	SecretKey   *string `json:"secret_key,omitempty"`
+	Routes      *string `json:"routes,omitempty"`
+	ModelRoutes *string `json:"model_routes,omitempty"`
+	UpdateAt    string  `json:"updated_at,omitempty"`
 }
 
 type fileModel struct {
@@ -217,9 +238,11 @@ func (s *Store) publish(m fileModel) {
 			Appended: normalizeRules(m.OpenViking.Exclude),
 		},
 		Langfuse: Langfuse{
-			URL:       pick(m.Langfuse.URL, s.def.LangfuseURL),
-			PublicKey: pick(m.Langfuse.PublicKey, s.def.LangfusePublicKey),
-			SecretKey: pick(m.Langfuse.SecretKey, s.def.LangfuseSecretKey),
+			URL:         pick(m.Langfuse.URL, s.def.LangfuseURL),
+			PublicKey:   pick(m.Langfuse.PublicKey, s.def.LangfusePublicKey),
+			SecretKey:   pick(m.Langfuse.SecretKey, s.def.LangfuseSecretKey),
+			Routes:      parseRoutes(pick(m.Langfuse.Routes, "")),
+			ModelRoutes: parseModelRoutes(pick(m.Langfuse.ModelRoutes, "")),
 		},
 	}
 	snap.OpenViking.Exclude = append(append([]string{}, LockedExclude...), snap.OpenViking.Appended...)
@@ -304,12 +327,14 @@ type OpenVikingPatch struct {
 
 // LangfusePatch 同 OpenVikingPatch。
 type LangfusePatch struct {
-	URL       *string `json:"url"`
-	PublicKey *string `json:"public_key"`
-	SecretKey *string `json:"secret_key"`
-	Actor     string  `json:"actor"`
-	Note      string  `json:"note"`
-	Clear     bool    `json:"clear"`
+	URL         *string `json:"url"`
+	PublicKey   *string `json:"public_key"`
+	SecretKey   *string `json:"secret_key"`
+	Routes      *string `json:"routes"`
+	ModelRoutes *string `json:"model_routes"`
+	Actor       string  `json:"actor"`
+	Note        string  `json:"note"`
+	Clear       bool    `json:"clear"`
 }
 
 // SaveOpenViking 校验并持久化 OpenViking 一路，成功后立即热生效。
@@ -384,6 +409,22 @@ func (s *Store) SaveLangfuse(p LangfusePatch) error {
 	}
 	if p.SecretKey != nil {
 		m.Langfuse.SecretKey = p.SecretKey
+	}
+	if p.Routes != nil {
+		if _, err := ParseLangfuseRoutes(*p.Routes); err != nil {
+			s.rawMu.Unlock()
+			return err
+		}
+		v := *p.Routes
+		m.Langfuse.Routes = &v
+	}
+	if p.ModelRoutes != nil {
+		if _, err := ParseLangfuseModelRoutes(*p.ModelRoutes); err != nil {
+			s.rawMu.Unlock()
+			return err
+		}
+		v := *p.ModelRoutes
+		m.Langfuse.ModelRoutes = &v
 	}
 	m.Langfuse.UpdateAt = time.Now().Format(time.RFC3339)
 	m.UpdateAt = m.Langfuse.UpdateAt
@@ -518,6 +559,8 @@ type OVView struct {
 
 // LFView 同上。
 type LFView struct {
+	Routes       string          `json:"routes"`
+	ModelRoutes  string          `json:"model_routes"`
 	URL          string          `json:"url"`
 	PublicKeySet bool            `json:"public_key_set"`
 	SecretKeySet bool            `json:"secret_key_set"`
@@ -554,6 +597,8 @@ func (s *Store) View() View {
 			UpdatedAt: m.OpenViking.UpdateAt,
 		},
 		Langfuse: LFView{
+			Routes:       strOr(m.Langfuse.Routes),
+			ModelRoutes:  strOr(m.Langfuse.ModelRoutes),
 			URL:          snap.Langfuse.URL,
 			PublicKeySet: snap.Langfuse.PublicKey != "",
 			SecretKeySet: snap.Langfuse.SecretKey != "",
@@ -844,4 +889,94 @@ func newToken() (string, error) {
 		return "", fmt.Errorf("生成写令牌失败: %w", err)
 	}
 	return hex.EncodeToString(b), nil
+}
+
+func strOr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+func ruleItems(raw string) []string {
+	repl := strings.NewReplacer("\n", ";", "\r", ";", "；", ";", "\t", " ")
+	return strings.Split(repl.Replace(raw), ";")
+}
+
+// ParseLangfuseRoutes 解析「来源=pk:sk」列表，支持分号或换行分隔。
+//
+//	doubao=pk-lf-a:sk-lf-a
+//	workbuddy=pk-lf-b:sk-lf-b
+//
+// 也可给单个来源指定端点：doubao=pk:sk|https://host/api/public/otel/v1/traces
+func ParseLangfuseRoutes(raw string) ([]LangfuseRoute, error) {
+	var out []LangfuseRoute
+	for _, item := range ruleItems(raw) {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		name, cred, ok := strings.Cut(item, "=")
+		if !ok {
+			return nil, fmt.Errorf("路由规则 %q 缺少等号：应为 source=pk:sk", item)
+		}
+		name = strings.ToLower(strings.TrimSpace(name))
+		url, pk, sk, err := splitCred(cred)
+		if err != nil {
+			return nil, fmt.Errorf("路由规则 %q：%w", item, err)
+		}
+		out = append(out, LangfuseRoute{Source: name, URL: url, PublicKey: pk, SecretKey: sk})
+	}
+	return out, nil
+}
+
+// ParseLangfuseModelRoutes 解析「模型子串=pk:sk」列表，规则统一小写。
+func ParseLangfuseModelRoutes(raw string) ([]LangfuseModelRoute, error) {
+	var out []LangfuseModelRoute
+	for _, item := range ruleItems(raw) {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		match, cred, ok := strings.Cut(item, "=")
+		if !ok {
+			return nil, fmt.Errorf("模型规则 %q 缺少等号：应为 embedding=pk:sk", item)
+		}
+		match = strings.ToLower(strings.TrimSpace(match))
+		url, pk, sk, err := splitCred(cred)
+		if err != nil {
+			return nil, fmt.Errorf("模型规则 %q：%w", item, err)
+		}
+		out = append(out, LangfuseModelRoute{Match: match, URL: url, PublicKey: pk, SecretKey: sk})
+	}
+	return out, nil
+}
+
+func splitCred(cred string) (url, pk, sk string, err error) {
+	cred = strings.TrimSpace(cred)
+	if u, rest, found := strings.Cut(cred, "|"); found {
+		url = strings.TrimSpace(u)
+		cred = strings.TrimSpace(rest)
+	}
+	pk, sk, ok := strings.Cut(cred, ":")
+	if !ok || strings.TrimSpace(pk) == "" || strings.TrimSpace(sk) == "" {
+		return "", "", "", fmt.Errorf("凭证应为 pk:sk")
+	}
+	return url, strings.TrimSpace(pk), strings.TrimSpace(sk), nil
+}
+
+func parseRoutes(raw string) []LangfuseRoute {
+	v, err := ParseLangfuseRoutes(raw)
+	if err != nil {
+		return nil
+	}
+	return v
+}
+
+func parseModelRoutes(raw string) []LangfuseModelRoute {
+	v, err := ParseLangfuseModelRoutes(raw)
+	if err != nil {
+		return nil
+	}
+	return v
 }

@@ -28,6 +28,8 @@ type Config struct {
 	// LangfuseRoutes 按来源覆盖 Langfuse 项目凭证，键为小写来源名。
 	// 未命中的来源回落到上面的全局配置。
 	LangfuseRoutes map[string]LangfuseRoute
+	// LangfuseModelRoutes 按模型名（子串）覆盖项目凭证，优先级高于来源路由。
+	LangfuseModelRoutes []LangfuseModelRoute
 
 	// OpenVikingURL 为空则该路不注册。写入用 Bearer key，root key 不行。
 	OpenVikingURL    string
@@ -79,20 +81,21 @@ type Config struct {
 // Load 读取环境变量并校验。
 func Load() (Config, error) {
 	c := Config{
-		Listen:            getenv("LATTICE_LISTEN", ":8099"),
-		UIListen:          getenv("LATTICE_UI_LISTEN", ":8098"),
-		UIToken:           os.Getenv("LATTICE_UI_TOKEN"),
-		LangfuseURL:       os.Getenv("LANGFUSE_OTLP_URL"),
-		LangfusePublicKey: os.Getenv("LANGFUSE_PUBLIC_KEY"),
-		LangfuseSecretKey: os.Getenv("LANGFUSE_SECRET_KEY"),
-		LangfuseRoutes:    parseLangfuseRoutes(os.Getenv("LANGFUSE_ROUTES")),
-		OpenVikingURL:     os.Getenv("OPENVIKING_URL"),
-		OpenVikingKey:     os.Getenv("OPENVIKING_API_KEY"),
-		OpenVikingPrefix:  getenv("OPENVIKING_URI_PREFIX", "viking://resources/lattice/traces"),
-		OpenVikingMode:    getenv("OPENVIKING_PROCESSING_MODE", "vectors_only"),
-		DataDir:           getenv("LATTICE_DATA_DIR", "data"),
-		UsageSyncURL:      os.Getenv("LATTICE_USAGE_SYNC_URL"),
-		UsageSyncToken:    os.Getenv("LATTICE_USAGE_SYNC_TOKEN"),
+		Listen:              getenv("LATTICE_LISTEN", ":8099"),
+		UIListen:            getenv("LATTICE_UI_LISTEN", ":8098"),
+		UIToken:             os.Getenv("LATTICE_UI_TOKEN"),
+		LangfuseURL:         os.Getenv("LANGFUSE_OTLP_URL"),
+		LangfusePublicKey:   os.Getenv("LANGFUSE_PUBLIC_KEY"),
+		LangfuseSecretKey:   os.Getenv("LANGFUSE_SECRET_KEY"),
+		LangfuseRoutes:      parseLangfuseRoutes(os.Getenv("LANGFUSE_ROUTES")),
+		LangfuseModelRoutes: parseLangfuseModelRoutes(os.Getenv("LANGFUSE_MODEL_ROUTES")),
+		OpenVikingURL:       os.Getenv("OPENVIKING_URL"),
+		OpenVikingKey:       os.Getenv("OPENVIKING_API_KEY"),
+		OpenVikingPrefix:    getenv("OPENVIKING_URI_PREFIX", "viking://resources/lattice/traces"),
+		OpenVikingMode:      getenv("OPENVIKING_PROCESSING_MODE", "vectors_only"),
+		DataDir:             getenv("LATTICE_DATA_DIR", "data"),
+		UsageSyncURL:        os.Getenv("LATTICE_USAGE_SYNC_URL"),
+		UsageSyncToken:      os.Getenv("LATTICE_USAGE_SYNC_TOKEN"),
 	}
 
 	var err error
@@ -358,6 +361,48 @@ func parseLangfuseRoutes(raw string) map[string]LangfuseRoute {
 			continue
 		}
 		out[name] = LangfuseRoute{URL: url, PublicKey: strings.TrimSpace(pk), SecretKey: strings.TrimSpace(sk)}
+	}
+	return out
+}
+
+// LangfuseModelRoute 是按模型名分项目的凭证。
+type LangfuseModelRoute struct {
+	Match     string
+	URL       string
+	PublicKey string
+	SecretKey string
+}
+
+// parseLangfuseModelRoutes 解析 LANGFUSE_MODEL_ROUTES。
+//
+// 形如 embedding=pk-lf-a:sk-lf-a;bge-m3=pk-lf-b:sk-lf-b
+// Match 统一转小写，按写入顺序匹配，先命中先用。
+func parseLangfuseModelRoutes(raw string) []LangfuseModelRoute {
+	var out []LangfuseModelRoute
+	for _, item := range strings.Split(raw, ";") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		match, cred, ok := strings.Cut(item, "=")
+		if !ok {
+			continue
+		}
+		match = strings.ToLower(strings.TrimSpace(match))
+		cred = strings.TrimSpace(cred)
+		var url string
+		if u, rest, found := strings.Cut(cred, "|"); found {
+			url = strings.TrimSpace(u)
+			cred = strings.TrimSpace(rest)
+		}
+		pk, sk, ok := strings.Cut(cred, ":")
+		if !ok || match == "" {
+			continue
+		}
+		out = append(out, LangfuseModelRoute{
+			Match: match, URL: url,
+			PublicKey: strings.TrimSpace(pk), SecretKey: strings.TrimSpace(sk),
+		})
 	}
 	return out
 }

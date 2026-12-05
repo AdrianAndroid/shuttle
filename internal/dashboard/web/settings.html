@@ -184,6 +184,14 @@
     <input type="password" id="lfSk" placeholder="留空 = 保持不变" autocomplete="off">
     <div class="hint" id="lfSkHint"></div>
 
+    <label>来源 → 独立项目（一行一条：source=pk:sk）</label>
+    <textarea id="lfRoutes" rows="3" placeholder="doubao=pk-lf-xxx:sk-lf-xxx&#10;workbuddy=pk-lf-yyy:sk-lf-yyy"></textarea>
+    <div class="hint">未列出的来源走上面的默认项目。保存后立即生效，不用重启。</div>
+
+    <label>模型 → 独立项目（一行一条：模型子串=pk:sk，子串不区分大小写）</label>
+    <textarea id="lfModelRoutes" rows="3" placeholder="embedding=pk-lf-zzz:sk-lf-zzz"></textarea>
+    <div class="hint">按 span 名或 gen_ai.request.model 做子串匹配，优先级高于来源规则；一批里模型不一致时不拆分，回落来源规则。</div>
+
     <div class="stats">
       <div><div class="k">状态</div><div class="v" id="lfEnabled">—</div></div>
       <div><div class="k">解析后的端点</div><div class="v" style="font-size:12px;word-break:break-all" id="lfEndpoint">—</div></div>
@@ -296,6 +304,8 @@ function src(overridden, key){
 function render(){
   if(!view) return;
   const ov = view.openviking, lf = view.langfuse;
+  if($('lfRoutes')) $('lfRoutes').value = lf.routes || '';
+  if($('lfModelRoutes')) $('lfModelRoutes').value = lf.model_routes || '';
 
   $('ovUrl').value = ov.url || '';
   $('ovPrefix').value = ov.prefix || '';
@@ -452,6 +462,8 @@ async function saveOV(){
 async function saveLF(){
   const body = {
     url: $('lfUrl').value.trim(),
+    routes: $('lfRoutes').value.trim(),
+    model_routes: $('lfModelRoutes').value.trim(),
     actor: 'panel'
   };
   const pk = $('lfPk').value.trim(), sk = $('lfSk').value.trim();

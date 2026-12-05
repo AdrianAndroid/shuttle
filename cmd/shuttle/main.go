@@ -94,6 +94,14 @@ func run() error {
 		}
 		lf.SetRoutes(routes)
 	}
+	if len(cfg.LangfuseModelRoutes) > 0 {
+		mr := make([]export.ModelRoute, 0, len(cfg.LangfuseModelRoutes))
+		for _, v := range cfg.LangfuseModelRoutes {
+			mr = append(mr, export.ModelRoute{Match: v.Match, Cred: export.LangfuseCred{
+				URL: v.URL, PublicKey: v.PublicKey, SecretKey: v.SecretKey}})
+		}
+		lf.SetModelRoutes(mr)
+	}
 	lf.Store = store
 	ov := export.NewOpenViking("", "", "", "", false, cfg.TimeoutFor("openviking"))
 	ov.Store = store
